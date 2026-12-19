@@ -4,6 +4,7 @@ A Discord music bot with a NodeLink audio backend - crisp playback, smart radio 
 
 ## Features
 
+- **Gapless playback with true crossfade** - the next song starts before the current one ends, with no silence between tracks (our standout)
 - High-quality Opus playback through NodeLink (Lavalink v4 compatible)
 - Smart Radio: start a station from a song, artist or playlist and tune it with thumbs up/down
 - Autoplay that avoids repeats and prefers official audio over music videos
@@ -11,7 +12,6 @@ A Discord music bot with a NodeLink audio backend - crisp playback, smart radio 
 - Queue control: jump, skip, move, shuffle, loop, seek
 - Synced karaoke lyrics
 - Playlists, radio preferences and now-playing notifications
-- Read-only web dashboard (see the separate website repository)
 
 ## Stack
 
