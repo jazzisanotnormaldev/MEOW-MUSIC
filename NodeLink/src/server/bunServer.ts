@@ -1,0 +1,659 @@
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
+import type { ServerWebSocket } from 'bun'
+import type PluginManager from '../managers/pluginManager.ts'
+import type { ApiNodelinkServer, ApiRequest } from '../typings/api/api.types.ts'
+import type {
+  BunSocketData,
+  IBunSocketWrapper,
+  NodelinkSocketType,
+  RequestShim,
+  ResponseShim,
+  SessionSocket
+} from '../typings/index.types.ts'
+import type { ClientInfo, ReqShim } from '../typings/shared.types.ts'
+import { isLoopbackRequest } from '../utils/clientAddress.ts'
+import { logger, parseClient, verifyDiscordID } from '../utils.ts'
+import { BunResponseShim } from './bunResponse.ts'
+
+const VOICE_PATH_RE = /^\/v4\/websocket\/voice\/([A-Za-z0-9]+)\/?$/
+const LIVE_PATH_RE = /^\/v4\/websocket\/youtube\/live\/([^/]+)\/?$/
+
+type RequestHandler = (
+  nodelink: ApiNodelinkServer,
+  req: RequestShim,
+  res: ResponseShim
+) => Promise<void>
+
+export interface BunServerContext extends ApiNodelinkServer {
+  pluginManager: Pick<PluginManager, 'callHook'>
+  sessions: {
+    resumableSessions: Map<string, unknown>
+    activeSessions: Map<string, { id: string; socket: SessionSocket | null }>
+    isResumable: (sessionId: string) => boolean
+    values: () => IterableIterator<{ id: string; socket: SessionSocket | null }>
+    clearSessions: () => void
+  }
+  socket: NodelinkSocketType
+}
+
+export class BunSocketWrapper
+  extends EventEmitter
+  implements IBunSocketWrapper
+{
+  ws: ServerWebSocket<BunSocketData>
+  remoteAddress: string
+  private initialFrames?: Array<string | Buffer>
+
+  constructor(ws: ServerWebSocket<BunSocketData>, deferInitialFrames = false) {
+    super()
+    this.ws = ws
+    this.remoteAddress = ws?.data?.remoteAddress || 'unknown'
+
+    if (deferInitialFrames) {
+      const frames: Array<string | Buffer> = []
+      this.initialFrames = frames
+      setTimeout(() => {
+        this.initialFrames = undefined
+        if (ws.readyState !== WebSocket.OPEN) return
+        for (const frame of frames) {
+          if (!this.send(frame)) break
+        }
+      }, 1)
+    }
+  }
+
+  send(data: string | Buffer): boolean {
+    if (this.initialFrames) {
+      this.initialFrames.push(
+        typeof data === 'string' ? data : Buffer.from(data)
+      )
+      return true
+    }
+
+    try {
+      const r = this.ws.send(data)
+      return r !== 0
+    } catch {
+      return false
+    }
+  }
+
+  ping(data?: string | Buffer): boolean {
+    try {
+      this.ws.ping?.(data)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  close(code?: number, reason?: string): void {
+    this.ws.close(code, reason)
+  }
+
+  terminate(): void {
+    this.ws.terminate()
+  }
+
+  destroy(): void {
+    this.terminate()
+  }
+
+  _handleMessage(message: string | Buffer): void {
+    this.emit('message', message)
+  }
+
+  _handleClose(code: number, reason: string): void {
+    this.emit('close', code, reason)
+  }
+}
+
+export function createBunServer(
+  context: BunServerContext,
+  getRequestHandler: () => Promise<RequestHandler>
+): ReturnType<typeof Bun.serve> {
+  const port = context.options.server.port
+  const host = context.options.server.host || '0.0.0.0'
+  const password = context.options.server.password
+
+  logger(
+    'warn',
+    'Server',
+    'Running with Bun.serve, remember this is experimental!'
+  )
+
+  const server = Bun.serve({
+    port,
+    hostname: host,
+    maxRequestBodySize: context.options.server?.maxBodySize ?? 1024 * 1024,
+    idleTimeout: 60,
+
+    error(error) {
+      logger(
+        'error',
+        'Server',
+        `HTTP server error: ${error instanceof Error ? error.message : String(error)}`
+      )
+      return new Response('Internal Server Error', { status: 500 })
+    },
+
+    async fetch(req, server) {
+      if (req.method === 'OPTIONS' && context.options.server.cors === true) {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods':
+              'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD',
+            'Access-Control-Allow-Headers':
+              req.headers.get('access-control-request-headers') ||
+              'Authorization, Content-Type, Accept, Origin, User-Agent, Client-Name, User-Id, Session-Id, X-Requested-With, Access-Control-Request-Method, Access-Control-Request-Headers',
+            'Access-Control-Max-Age': '86400',
+            'Nodelink-Api-Version': '4',
+            IamNodelink: 'true'
+          }
+        })
+      }
+
+      const url = new URL(req.url)
+      const pathname = url.pathname.endsWith('/')
+        ? url.pathname.slice(0, -1)
+        : url.pathname
+
+      if (pathname === '/v4/profiler/socket') {
+        const remoteAddress = server.requestIP(req)?.address || 'unknown'
+        const isInternal = isLoopbackRequest(
+          remoteAddress,
+          Object.fromEntries(req.headers)
+        )
+        const endpoint = context.options.cluster?.endpoint || {}
+        const patchEnabled = endpoint.patchEnabled === true
+        const allowExternalPatch = endpoint.allowExternalPatch === true
+        const expectedCode =
+          typeof endpoint.code === 'string' && endpoint.code.length > 0
+            ? endpoint.code
+            : ''
+        const providedCode =
+          url.searchParams.get('code') ||
+          req.headers.get('x-nodelink-code') ||
+          req.headers.get('x-worker-code')
+
+        if (!patchEnabled) {
+          return new Response('Profiler socket endpoint is disabled.', {
+            status: 403,
+            statusText: 'Forbidden'
+          })
+        }
+        if (!allowExternalPatch && !isInternal) {
+          return new Response('External profiler socket access is blocked.', {
+            status: 403,
+            statusText: 'Forbidden'
+          })
+        }
+
+        const serverPassword = context.options.server.password
+        const authHeader = req.headers.get('authorization')
+        const isServerAuth =
+          authHeader === serverPassword ||
+          authHeader === `Bearer ${serverPassword}`
+        const isCodeAuth =
+          typeof expectedCode === 'string' &&
+          expectedCode.length > 0 &&
+          typeof providedCode === 'string' &&
+          providedCode.length > 0 &&
+          providedCode === expectedCode
+
+        if (!isServerAuth && !isCodeAuth) {
+          return new Response('Invalid or missing profiler code.', {
+            status: 403,
+            statusText: 'Forbidden'
+          })
+        }
+
+        const success = server.upgrade(req, {
+          data: {
+            clientInfo: { name: 'ProfilerUI', version: '1' },
+            sessionId: null,
+            reqHeaders: Object.fromEntries(req.headers),
+            remoteAddress,
+            url: req.url,
+            pathname,
+            eventName: '/v4/profiler/socket',
+            routeId: null
+          }
+        })
+
+        if (success) return undefined
+        return new Response('WebSocket upgrade failed', { status: 400 })
+      }
+
+      const voiceMatch = pathname.match(VOICE_PATH_RE)
+      const liveMatch = pathname.match(LIVE_PATH_RE)
+      const isMainWs = pathname === '/v4/websocket'
+
+      if (isMainWs || voiceMatch || liveMatch) {
+        const peerAddress = server.requestIP(req)?.address || 'unknown'
+        const upgradeReqShim: ApiRequest = {
+          method: req.method,
+          url: req.url,
+          headers: Object.fromEntries(req.headers),
+          socket: { remoteAddress: peerAddress }
+        }
+        const remoteAddress =
+          context.admissionManager.resolveClientAddress(upgradeReqShim) ??
+          peerAddress
+        const clientAddress = `[External] (${remoteAddress})`
+
+        const isIpBlocked = context.admissionManager.isIpBlocked(remoteAddress)
+        if (isIpBlocked) {
+          return new Response('Forbidden', {
+            status: 403,
+            statusText: 'Forbidden'
+          })
+        }
+
+        const admissionContext = context.admissionManager.resolveContext(
+          upgradeReqShim,
+          url
+        )
+        const admissionDecision =
+          context.admissionManager.admit(admissionContext)
+        if (!admissionDecision.allowed) {
+          return new Response('Too Many Requests', {
+            status: admissionDecision.status,
+            statusText: 'Too Many Requests',
+            headers: {
+              'Retry-After': String(admissionDecision.retryAfterSeconds),
+              'Nodelink-Api-Version': '4',
+              IamNodelink: 'true'
+            }
+          })
+        }
+
+        const clientName = req.headers.get('client-name')
+        const auth = req.headers.get('authorization')
+        const userId = req.headers.get('user-id')
+        let sessionId = req.headers.get('session-id')
+
+        if (auth !== password) {
+          context.admissionManager.recordAuthFailure(remoteAddress)
+          logger(
+            'warn',
+            'Server',
+            `Unauthorized connection attempt from ${clientAddress} - Invalid password provided: ${auth || 'None'}`
+          )
+          return new Response('Invalid password provided.', {
+            status: 401,
+            statusText: 'Unauthorized',
+            headers: {
+              'Nodelink-Api-Version': '4',
+              IamNodelink: 'true'
+            }
+          })
+        }
+
+        if (
+          context.options.playback.disablePlayers &&
+          (isMainWs || voiceMatch)
+        ) {
+          return new Response('Discord players are disabled on this server.', {
+            status: 404,
+            statusText: 'Not Found',
+            headers: { 'Nodelink-Api-Version': '4', IamNodelink: 'true' }
+          })
+        }
+
+        if (!clientName) {
+          logger('warn', 'Server', `Missing client-name from ${clientAddress}`)
+          return new Response('Invalid or missing Client-Name header.', {
+            status: 400,
+            statusText: 'Bad Request',
+            headers: {
+              'Nodelink-Api-Version': '4',
+              IamNodelink: 'true'
+            }
+          })
+        }
+
+        if (!userId || !verifyDiscordID(userId)) {
+          logger('warn', 'Server', `Invalid user ID from ${clientAddress}`)
+          return new Response('Invalid or missing User-Id header.', {
+            status: 400,
+            statusText: 'Bad Request',
+            headers: {
+              'Nodelink-Api-Version': '4',
+              IamNodelink: 'true'
+            }
+          })
+        }
+
+        const clientInfo = parseClient(clientName) as ClientInfo | null
+        if (!clientInfo) {
+          logger('warn', 'Server', `Invalid client-name from ${clientAddress}`)
+          return new Response('Invalid or missing Client-Name header.', {
+            status: 400,
+            statusText: 'Bad Request',
+            headers: {
+              'Nodelink-Api-Version': '4',
+              IamNodelink: 'true'
+            }
+          })
+        }
+
+        let eventName = '/v4/websocket'
+        let routeId: string | null = null
+        if (voiceMatch) {
+          if (!context.options.playback.voiceReceive?.enabled) {
+            return new Response('Voice receive disabled.', {
+              status: 404,
+              statusText: 'Not Found',
+              headers: {
+                'Nodelink-Api-Version': '4',
+                IamNodelink: 'true'
+              }
+            })
+          }
+          eventName = '/v4/websocket/voice'
+          routeId = voiceMatch[1] ?? null
+        } else if (liveMatch) {
+          eventName = '/v4/websocket/youtube/live'
+          routeId = liveMatch[1] ?? null
+        }
+
+        if (sessionId && !context.sessions.isResumable(sessionId)) {
+          logger(
+            'warn',
+            'Server',
+            `Session-ID provided by ${clientAddress} does not exist or is not resumable: ${sessionId}, creating a new session`
+          )
+          sessionId = null
+        }
+
+        const releaseCapacity = context.admissionManager.reserveUpgrade(
+          peerAddress,
+          admissionContext.ip,
+          true
+        )
+        if (!releaseCapacity) {
+          return new Response('Too many concurrent connections.', {
+            status: 429,
+            statusText: 'Too Many Requests',
+            headers: {
+              'Nodelink-Api-Version': '4',
+              IamNodelink: 'true'
+            }
+          })
+        }
+
+        const success = server.upgrade(req, {
+          data: {
+            clientInfo,
+            sessionId,
+            reqHeaders: Object.fromEntries(req.headers),
+            remoteAddress,
+            url: req.url,
+            pathname,
+            eventName,
+            routeId,
+            releaseCapacity
+          }
+        })
+
+        if (success) return undefined
+        releaseCapacity()
+        return new Response('WebSocket upgrade failed', {
+          status: 400,
+          headers: {
+            'Nodelink-Api-Version': '4',
+            IamNodelink: 'true'
+          }
+        })
+      }
+
+      return new Promise((resolve) => {
+        const body = req.body
+          ? Readable.fromWeb(req.body, { signal: req.signal })
+          : Readable.from([])
+        body.on('error', (error: Error) => {
+          logger(
+            'debug',
+            'Server',
+            `Bun request body read failed: ${error.message}`
+          )
+        })
+        const reqShim = Object.assign(body, {
+          method: req.method,
+          url: url.pathname + url.search,
+          headers: Object.fromEntries(req.headers),
+          socket: { remoteAddress: server.requestIP(req)?.address }
+        })
+
+        const resShim = new BunResponseShim({
+          resolve,
+          onStreamStart: () => server.timeout(req, 0)
+        })
+
+        req.signal.addEventListener(
+          'abort',
+          () => {
+            if (!resShim.writableEnded && !resShim.destroyed) resShim.destroy()
+          },
+          { once: true }
+        )
+
+        void Promise.resolve()
+          .then(async () => {
+            context.pluginManager.callHook('onRESTRequest', reqShim, resShim)
+            if (resShim.writableEnded) return
+            const handler = await getRequestHandler()
+            await handler(context, reqShim, resShim)
+          })
+          .catch((error: Error) => {
+            logger(
+              'error',
+              'Server',
+              `Failed to handle Bun request: ${error.message}`
+            )
+            if (!resShim._status || resShim._status < 400) {
+              resShim.writeHead(500, { 'Content-Type': 'text/plain' })
+            }
+            resShim.end('Internal Server Error')
+          })
+      })
+    },
+
+    websocket: {
+      sendPings: true,
+      idleTimeout: 120,
+      maxPayloadLength: 1024 * 1024 * 16,
+      closeOnBackpressureLimit: true,
+      data: {} as BunSocketData,
+      open(ws) {
+        if (!ws.data) {
+          try {
+            ws.close(1011, 'Missing socket data')
+          } catch {}
+          return
+        }
+        const wrapper = new BunSocketWrapper(
+          ws,
+          ws.data.pathname === '/v4/websocket'
+        )
+        ws.data.wrapper = wrapper
+
+        const {
+          clientInfo,
+          sessionId,
+          reqHeaders,
+          pathname,
+          eventName,
+          routeId
+        } = ws.data
+
+        const reqShim: ReqShim = {
+          headers: reqHeaders as Record<string, string | string[]>,
+          url: ws.data.url,
+          socket: { remoteAddress: ws.data.remoteAddress }
+        }
+
+        if (pathname === '/v4/profiler/socket') {
+          logger(
+            'info',
+            'ProfilerSocket',
+            `Profiler socket connected from [External] (${ws.data.remoteAddress})`
+          )
+          context.socket?.emit(
+            '/v4/profiler/socket',
+            wrapper,
+            reqShim,
+            null,
+            null
+          )
+          return
+        }
+
+        logger(
+          'info',
+          'Server',
+          `\x1b[36m${clientInfo.name}\x1b[0m${
+            clientInfo.version ? `/\x1b[32mv${clientInfo.version}\x1b[0m` : ''
+          } connected from [External] (${ws.data.remoteAddress}) | \x1b[33mURL:\x1b[0m ${ws.data.url}`
+        )
+
+        if (context.socket) {
+          context.socket.emit(
+            eventName ?? '/v4/websocket',
+            wrapper,
+            reqShim,
+            clientInfo,
+            sessionId,
+            routeId ?? null
+          )
+        }
+      },
+      message(ws: ServerWebSocket<BunSocketData>, message: string | Buffer) {
+        const wrapper = ws.data?.wrapper
+        if (!wrapper) {
+          logger(
+            'debug',
+            'WebSocket',
+            `Bun message received without wrapper (remote: ${ws.data?.remoteAddress || 'unknown'})`
+          )
+          return
+        }
+        wrapper._handleMessage(message)
+      },
+      close(ws: ServerWebSocket<BunSocketData>, code: number, reason: string) {
+        ws.data?.releaseCapacity?.()
+        const wrapper = ws.data?.wrapper
+        if (!wrapper) {
+          logger(
+            'debug',
+            'WebSocket',
+            `Bun close received without wrapper (code: ${code}, remote: ${ws.data?.remoteAddress || 'unknown'})`
+          )
+          return
+        }
+        wrapper._handleClose(code, reason)
+      },
+      error(error, ws) {
+        logger(
+          'error',
+          'WebSocket',
+          `Bun WebSocket error from ${ws.data?.remoteAddress || 'unknown'}: ${error.message}`
+        )
+        const wrapper = ws.data?.wrapper
+        if (wrapper && wrapper.listenerCount('error') > 0) {
+          try {
+            wrapper.emit('error', error)
+          } catch (listenerError) {
+            logger(
+              'error',
+              'WebSocket',
+              `WebSocket error listener failed: ${String(listenerError)}`
+            )
+          }
+        }
+      }
+    }
+  })
+
+  logger(
+    'started',
+    'Server',
+    `Successfully listening on ${host}:${port} (Bun Native)`
+  )
+
+  return server
+}
+
+export async function cleanupBunServer(
+  context: BunServerContext,
+  server: { stop: (force?: boolean) => Promise<void>; unref: () => void }
+): Promise<void> {
+  try {
+    logger('info', 'WebSocket', 'Stopping Bun server...')
+
+    let closedCount = 0
+    for (const session of context.sessions.values()) {
+      if (!session.socket) continue
+      try {
+        session.socket.close(1000, 'Server shutdown')
+        closedCount++
+      } catch (_e) {
+        try {
+          ;(session.socket as SessionSocket).destroy?.()
+        } catch (_destroyErr) {
+          logger(
+            'debug',
+            'WebSocket',
+            `Failed to close/destroy socket for session ${session.id}`
+          )
+        }
+      }
+    }
+    context.sessions.clearSessions()
+    logger(
+      'info',
+      'WebSocket',
+      `Signalled close to ${closedCount} WebSocket connection(s)`
+    )
+
+    await new Promise<void>((resolveStop) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        resolveStop()
+      }
+
+      const forceTimer = setTimeout(() => {
+        server.stop(true).then(finish, finish)
+      }, 1500)
+
+      server.stop(false).then(
+        () => {
+          clearTimeout(forceTimer)
+          finish()
+        },
+        () => {
+          clearTimeout(forceTimer)
+          server.stop(true).then(finish, finish)
+        }
+      )
+    })
+
+    try {
+      server.unref()
+    } catch {}
+    logger('info', 'WebSocket', 'Bun server stopped successfully')
+  } catch (e) {
+    const error = e as Error
+    logger(
+      'error',
+      'WebSocket',
+      `Error stopping Bun server: ${error?.message ?? String(e)}`
+    )
+  }
+}

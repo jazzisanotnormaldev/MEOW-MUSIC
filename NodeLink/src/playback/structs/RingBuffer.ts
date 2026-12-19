@@ -1,0 +1,138 @@
+import { bufferPool } from './BufferPool.ts'
+
+export class RingBuffer {
+  private buffer: Buffer | null
+  private readonly size: number
+  private capacity: number
+  private writeOffset: number
+  private readOffset: number
+  private _length: number
+
+  public get length(): number {
+    return this._length
+  }
+
+  constructor(size: number, initialSize = size) {
+    this.buffer = bufferPool.acquire(Math.min(initialSize, size))
+    this.size = size
+    this.capacity = Math.min(this.buffer.length, size)
+    this.writeOffset = 0
+    this.readOffset = 0
+    this._length = 0
+  }
+
+  public dispose(): void {
+    if (this.buffer) {
+      bufferPool.release(this.buffer)
+      this.buffer = null
+    }
+  }
+
+  public write(chunk: Buffer): void {
+    let buffer = this.buffer
+    if (!buffer) return
+
+    const bytesToWrite = Math.min(chunk.length, this.size)
+    const newLength = this._length + bytesToWrite
+    if (newLength > this.capacity && this.capacity < this.size) {
+      const grown = bufferPool.acquire(
+        Math.min(this.size, Math.max(newLength, this.capacity * 2))
+      )
+      const firstPart = Math.min(this._length, this.capacity - this.readOffset)
+      buffer.copy(grown, 0, this.readOffset, this.readOffset + firstPart)
+      buffer.copy(grown, firstPart, 0, this._length - firstPart)
+      bufferPool.release(buffer)
+      this.buffer = buffer = grown
+      this.capacity = Math.min(grown.length, this.size)
+      this.readOffset = 0
+      this.writeOffset = this._length
+    }
+
+    const availableAtEnd = this.capacity - this.writeOffset
+
+    if (bytesToWrite <= availableAtEnd) {
+      chunk.copy(buffer, this.writeOffset, 0, bytesToWrite)
+    } else {
+      chunk.copy(buffer, this.writeOffset, 0, availableAtEnd)
+      chunk.copy(buffer, 0, availableAtEnd, bytesToWrite)
+    }
+
+    if (newLength > this.size) {
+      this.readOffset = (this.readOffset + (newLength - this.size)) % this.size
+      this._length = this.size
+    } else {
+      this._length = newLength
+    }
+    this.writeOffset = (this.writeOffset + bytesToWrite) % this.capacity
+  }
+
+  public read(n: number): Buffer | null {
+    if (!this.buffer) return null
+
+    const bytesToRead = Math.min(Math.max(0, n), this._length)
+    if (bytesToRead === 0) return null
+
+    const out = Buffer.allocUnsafe(bytesToRead)
+
+    const availableAtEnd = this.capacity - this.readOffset
+    if (bytesToRead <= availableAtEnd) {
+      this.buffer.copy(out, 0, this.readOffset, this.readOffset + bytesToRead)
+    } else {
+      this.buffer.copy(out, 0, this.readOffset, this.capacity)
+      this.buffer.copy(out, availableAtEnd, 0, bytesToRead - availableAtEnd)
+    }
+
+    this.readOffset = (this.readOffset + bytesToRead) % this.capacity
+    this._length -= bytesToRead
+    return out
+  }
+
+  public skip(n: number): number {
+    const bytesToSkip = Math.min(Math.max(0, n), this._length)
+    this.readOffset = (this.readOffset + bytesToSkip) % this.capacity
+    this._length -= bytesToSkip
+    return bytesToSkip
+  }
+
+  public peek(n: number): Buffer | null {
+    if (!this.buffer) return null
+
+    const bytesToPeek = Math.min(Math.max(0, n), this._length)
+    if (bytesToPeek === 0) return null
+    const availableAtEnd = this.capacity - this.readOffset
+    if (bytesToPeek <= availableAtEnd) {
+      return this.buffer.subarray(
+        this.readOffset,
+        this.readOffset + bytesToPeek
+      )
+    }
+
+    const out = Buffer.allocUnsafe(bytesToPeek)
+    this.buffer.copy(out, 0, this.readOffset, this.capacity)
+    this.buffer.copy(out, availableAtEnd, 0, bytesToPeek - availableAtEnd)
+    return out
+  }
+
+  public getContiguous(n: number): Buffer | null {
+    if (!this.buffer) return null
+
+    const bytesToGet = Math.min(Math.max(0, n), this._length)
+    if (bytesToGet === 0) return null
+    const availableAtEnd = this.capacity - this.readOffset
+
+    if (bytesToGet <= availableAtEnd) {
+      return this.buffer.subarray(this.readOffset, this.readOffset + bytesToGet)
+    }
+
+    const out = Buffer.allocUnsafe(bytesToGet)
+    this.buffer.copy(out, 0, this.readOffset, this.capacity)
+    this.buffer.copy(out, availableAtEnd, 0, bytesToGet - availableAtEnd)
+    return out
+  }
+
+  public clear(): void {
+    this.writeOffset = 0
+    this.readOffset = 0
+    this._length = 0
+  }
+}

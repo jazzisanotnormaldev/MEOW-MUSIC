@@ -1,0 +1,14 @@
+node_modules
+npm-debug.log
+logs
+dist
+.cache
+.git
+.github
+.vscode
+Dockerfile
+docker-compose.yml
+README.md
+LICENSE
+biome.json
+commitlint.config.mjs

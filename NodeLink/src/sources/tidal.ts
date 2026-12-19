@@ -1,0 +1,983 @@
+
+import path from 'node:path'
+import { PassThrough } from 'node:stream'
+import type {
+  SourceResult,
+  TrackInfo,
+  TrackStreamResult,
+  TrackUrlResult,
+  WorkerNodeLink
+} from '../typings/sources/source.types.ts'
+import type { SourceTestCase } from '../typings/sources/test.types.ts'
+import type {
+  BestMatchCandidate,
+  TrackEncodeInput
+} from '../typings/utils.types.ts'
+import {
+  encodeTrack,
+  getBestMatch,
+  http1makeRequest,
+  logger,
+  makeRequest
+} from '../utils.ts'
+
+const API_BASE = 'https://api.tidal.com/v1/'
+const CACHE_VALIDITY_DAYS = 7
+const TIDAL_ASSET_URL = 'https://tidal.com/assets/index-CJ0DsMmf.js'
+const DEFAULT_HIFI_QUALITIES = ['HI_RES_LOSSLESS', 'LOSSLESS', 'HIGH', 'LOW']
+
+export default class TidalSource {
+  public static readonly _TESTS: SourceTestCase[] = [
+    {
+      id: 'tidal.track.resolve',
+      name: 'Tidal Track URL resolution',
+      input: {
+        type: 'resolve',
+        value: 'https://tidal.com/browse/track/20115564'
+      },
+      expect: {
+        result: { type: 'track' },
+        metadata: {
+          title: { op: 'matches', value: 'Get Lucky' },
+          author: { op: 'matches', value: 'Daft Punk' },
+          sourceName: { op: 'equals', value: 'tidal' }
+        }
+      }
+    },
+    {
+      id: 'tidal.album.resolve',
+      name: 'Tidal Album URL resolution',
+      input: {
+        type: 'resolve',
+        value: 'https://tidal.com/browse/album/20115556'
+      },
+      expect: {
+        result: { type: 'playlist' },
+        collection: { minItems: 10 },
+        metadata: {
+          author: { op: 'matches', value: 'Daft Punk' }
+        }
+      }
+    },
+    {
+      id: 'tidal.playlist.resolve',
+      name: 'Tidal Playlist URL resolution',
+      input: {
+        type: 'resolve',
+        value:
+          'https://tidal.com/browse/playlist/edf3b7d2-cb42-41d7-93c0-afa2a395521b'
+      },
+      expect: {
+        result: { type: 'playlist' },
+        collection: { minItems: 20 }
+      }
+    },
+    {
+      id: 'tidal.search.tdsearch',
+      name: 'Tidal Search query (tdsearch:)',
+      input: {
+        type: 'search',
+        searchType: 'tdsearch',
+        value: 'Daft Punk Get Lucky'
+      },
+      expect: {
+        result: { type: 'search' },
+        collection: { minItems: 1 },
+        metadata: {
+          title: { op: 'matches', value: 'Get Lucky' },
+          sourceName: { op: 'equals', value: 'tidal' }
+        }
+      }
+    }
+  ]
+
+  public readonly nodelink: WorkerNodeLink
+
+  public readonly config: Record<string, unknown>
+
+  public readonly searchTerms: string[]
+
+  public readonly recommendationTerm: string[]
+
+  public readonly patterns: RegExp[]
+
+  public readonly priority: number
+
+  public token: string | null
+
+  public readonly countryCode: string
+
+  public readonly playlistLoadLimit: number
+
+  public readonly playlistPageLoadConcurrency: number
+
+  public readonly tokenCachePath: string
+
+  public readonly hifiApis: string[]
+
+  public readonly hifiQualities: string[]
+
+  public constructor(nodelink: WorkerNodeLink) {
+    this.nodelink = nodelink
+    const sourceConfig = this.asRecord(this.nodelink.options.sources?.tidal)
+    this.config = sourceConfig || {}
+    this.searchTerms = ['tdsearch']
+    this.recommendationTerm = ['tdrec']
+    this.patterns = [
+      /^https?:\/\/(?:(?:listen|www)\.)?tidal\.com\/(?:browse\/)?(?<type>album|track|playlist|mix|artist)\/(?<id>[a-zA-Z0-9-]+)(?:\/[a-zA-Z0-9/_-]*)?(?:\?.*)?$/
+    ]
+    this.priority = 90
+    this.token = this.asString(this.config.token)
+    this.countryCode = this.asString(this.config.countryCode) || 'US'
+    this.playlistLoadLimit = this.asNumber(this.config.playlistLoadLimit) ?? 2
+    this.playlistPageLoadConcurrency =
+      this.asNumber(this.config.playlistPageLoadConcurrency) ?? 5
+    this.tokenCachePath = path.join(process.cwd(), '.cache', 'tidal_token.json')
+    this.hifiApis = this.toStringArray(this.config.hifiApis).map((url) =>
+      url.replace(/\/$/, '')
+    )
+    const configuredQualities = this.toStringArray(this.config.hifiQualities)
+    this.hifiQualities =
+      configuredQualities.length > 0
+        ? configuredQualities
+        : DEFAULT_HIFI_QUALITIES
+    this.streamCapabilities = {
+      protocols: ['https'],
+      formats: ['flac', 'm4a', 'mp4'],
+      codecs: ['flac', 'aac']
+    }
+  }
+
+  public readonly streamCapabilities: import('../typings/sources/source.types.ts').SourceStreamCapabilities
+
+  public async setup(): Promise<boolean> {
+    if (this.token && this.token !== 'token_here') return true
+
+    const cachedToken =
+      this.nodelink.credentialManager?.get<string>('tidal_token')
+    if (cachedToken) {
+      this.token = cachedToken
+      logger('info', 'Tidal', 'Loaded valid token from CredentialManager.')
+      return true
+    }
+
+    try {
+      const res = await fetch(TIDAL_ASSET_URL)
+      if (!res.ok) throw new Error(`Status ${res.status}`)
+
+      const token = this.extractSecondClientId(await res.text())
+      if (token) {
+        this.token = token
+        logger('info', 'Tidal', 'Fetched new token.')
+        this.nodelink.credentialManager?.set(
+          'tidal_token',
+          token,
+          CACHE_VALIDITY_DAYS * 24 * 60 * 60 * 1000
+        )
+      } else {
+        logger('warn', 'Tidal', 'No clientId found in remote asset')
+      }
+    } catch (error) {
+      logger(
+        'warn',
+        'Tidal',
+        `Token fetch failed: ${this.getErrorMessage(error)}`
+      )
+    }
+
+    return true
+  }
+
+  public async search(
+    query: string,
+    sourceTerm?: string
+  ): Promise<SourceResult> {
+    if (sourceTerm && this.recommendationTerm.includes(sourceTerm)) {
+      return this.getRecommendations(query)
+    }
+
+    try {
+      const limit = this.asNumber(this.nodelink.options.search.maxResults) ?? 10
+      const data = await this.getJson('search', {
+        query,
+        limit,
+        types: 'TRACKS'
+      })
+
+      const tracksBlock = this.asRecord(data?.tracks)
+      const items = this.asArrayRecords(tracksBlock?.items)
+      if (items.length === 0) return { loadType: 'empty', data: {} }
+
+      const tracks = items
+        .map((item) => this.buildTrack(item))
+        .filter(
+          (
+            item
+          ): item is {
+            encoded: string
+            info: TrackInfo
+            pluginInfo: Record<string, unknown>
+          } => item !== null
+        )
+      return { loadType: 'search', data: tracks }
+    } catch (error) {
+      return {
+        loadType: 'error',
+        exception: { message: this.getErrorMessage(error), severity: 'fault' }
+      }
+    }
+  }
+
+  public async resolve(url: string): Promise<SourceResult> {
+    const pattern = this.patterns[0]
+    if (!pattern) return { loadType: 'empty', data: {} }
+
+    const match = url.match(pattern)
+    if (!match?.groups) return { loadType: 'empty', data: {} }
+
+    let type = match.groups.type
+    let id = match.groups.id
+
+    const nestedTrack = url.match(
+      /\/album\/[a-zA-Z0-9-]+\/track\/(?<trackId>[a-zA-Z0-9-]+)/
+    )
+    if (nestedTrack?.groups?.trackId) {
+      type = 'track'
+      id = nestedTrack.groups.trackId
+    }
+
+    if (!type || !id) return { loadType: 'empty', data: {} }
+
+    try {
+      switch (type) {
+        case 'track':
+          return this.resolveTrack(id)
+        case 'album':
+          return this.resolveAlbum(id)
+        case 'mix':
+          return this.getMix(id)
+        case 'playlist':
+          return this.resolvePlaylist(id)
+        case 'artist':
+          return this.resolveArtist(id)
+        default:
+          return { loadType: 'empty', data: {} }
+      }
+    } catch (error) {
+      return {
+        loadType: 'error',
+        exception: { message: this.getErrorMessage(error), severity: 'fault' }
+      }
+    }
+  }
+
+  public async getRecommendations(query: string): Promise<SourceResult> {
+    let trackId = query
+    if (!/^[0-9]+$/.test(query)) {
+      const searchRes = await this.search(query, 'tdsearch')
+      if (searchRes.loadType !== 'search') {
+        return { loadType: 'empty', data: {} }
+      }
+      const tracks = this.toTrackInfoArray(searchRes.data)
+      if (tracks.length > 0) {
+        trackId = tracks[0]?.identifier || trackId
+      } else {
+        return { loadType: 'empty', data: {} }
+      }
+    }
+
+    try {
+      const data = await this.getJson(`tracks/${trackId}`)
+      const mixes = this.asRecord(data?.mixes)
+      const mixId = this.asString(mixes?.TRACK_MIX)
+      if (!mixId) return { loadType: 'empty', data: {} }
+
+      return this.getMix(mixId)
+    } catch (error) {
+      return {
+        loadType: 'error',
+        exception: { message: this.getErrorMessage(error), severity: 'fault' }
+      }
+    }
+  }
+
+  public async getMix(mixId: string): Promise<SourceResult> {
+    try {
+      const data = await this.getJson(`mixes/${mixId}/items`, { limit: 100 })
+      const items = this.asArrayRecords(data?.items)
+      if (items.length === 0) return { loadType: 'empty', data: {} }
+
+      const tracks = items
+        .map((item) => this.asRecord(item.item) || item)
+        .map((item) => this.buildTrack(item))
+        .filter(
+          (
+            item
+          ): item is {
+            encoded: string
+            info: TrackInfo
+            pluginInfo: Record<string, unknown>
+          } => item !== null
+        )
+
+      return {
+        loadType: 'playlist',
+        data: {
+          info: { name: `Mix: ${mixId}`, selectedTrack: 0 },
+          pluginInfo: { type: 'recommendations' },
+          tracks
+        }
+      }
+    } catch (error) {
+      return {
+        loadType: 'error',
+        exception: { message: this.getErrorMessage(error), severity: 'fault' }
+      }
+    }
+  }
+
+  public async getTrackUrl(
+    decodedTrack: TrackInfo,
+    itag?: number,
+    forceRefresh = false
+  ): Promise<
+    TrackUrlResult | { exception: { message: string; severity: string } }
+  > {
+    try {
+      logger(
+        'debug',
+        'Tidal',
+        `Attempting direct hifi for: ${decodedTrack.title} [${decodedTrack.identifier}]`
+      )
+      const direct = await this.getHifiStreamUrl(decodedTrack.identifier)
+      if (direct) {
+        return { url: direct.url, protocol: 'https', format: direct.format }
+      }
+
+      logger(
+        'debug',
+        'Tidal',
+        `Falling back to default search mirror for: ${decodedTrack.title}`
+      )
+      const query = `${decodedTrack.title} ${decodedTrack.author}`
+
+      if (!this.nodelink.sources) {
+        return {
+          exception: {
+            message: 'Default source search is not available.',
+            severity: 'fault'
+          }
+        }
+      }
+
+      let searchResult = await this.nodelink.sources.searchWithDefault(
+        decodedTrack.isrc ? `"${decodedTrack.isrc}"` : query
+      )
+
+      if (
+        searchResult.loadType !== 'search' ||
+        searchResult.data.length === 0
+      ) {
+        searchResult = await this.nodelink.sources.searchWithDefault(query)
+      }
+
+      if (
+        searchResult.loadType !== 'search' ||
+        searchResult.data.length === 0
+      ) {
+        return {
+          exception: {
+            message: 'No matching track found on default source.',
+            severity: 'common'
+          }
+        }
+      }
+
+      const tracks = this.toTrackInfoArray(searchResult.data)
+      const candidates: BestMatchCandidate[] = tracks.map((track) => ({
+        info: track
+      }))
+      const bestMatch = getBestMatch(candidates, decodedTrack)
+      if (!bestMatch) {
+        return {
+          exception: {
+            message: 'No suitable alternative found after filtering.',
+            severity: 'common'
+          }
+        }
+      }
+
+      const fallbackTrack = tracks.find(
+        (track) =>
+          track.title === bestMatch.info.title &&
+          track.author === bestMatch.info.author &&
+          track.length === bestMatch.info.length
+      )
+      if (!fallbackTrack) {
+        return {
+          exception: {
+            message: 'No suitable alternative found after filtering.',
+            severity: 'common'
+          }
+        }
+      }
+
+      const sourceManager = this.nodelink.sources
+      if (!sourceManager) {
+        return {
+          exception: {
+            message: 'Source manager is not available.',
+            severity: 'fault'
+          }
+        }
+      }
+
+      const streamInfo = await sourceManager.getTrackUrl(
+        fallbackTrack,
+        itag,
+        forceRefresh
+      )
+      return { newTrack: { info: fallbackTrack }, ...streamInfo }
+    } catch (error) {
+      const message = this.getErrorMessage(error)
+      logger(
+        'error',
+        'Tidal',
+        `getTrackUrl failed for "${decodedTrack.title}": ${message}`
+      )
+      return { exception: { message, severity: 'fault' } }
+    }
+  }
+
+  public async loadStream(
+    decodedTrack: TrackInfo,
+    url: string
+  ): Promise<
+    TrackStreamResult | { exception: { message: string; severity: string } }
+  > {
+    try {
+      const { stream, error, statusCode } = await makeRequest(url, {
+        method: 'GET',
+        streamOnly: true
+      })
+
+      if (error || (statusCode !== 200 && statusCode !== 206) || !stream) {
+        const message = error || `Status ${statusCode}`
+        logger(
+          'error',
+          'Tidal',
+          `Stream fetch failed for ${decodedTrack.title}: ${message}`
+        )
+        return { exception: { message, severity: 'fault' } }
+      }
+
+      const passthrough = new PassThrough()
+      stream.on('data', (chunk) => {
+        if (!passthrough.write(chunk)) stream.pause()
+      })
+      passthrough.on('drain', () => {
+        stream.resume()
+      })
+      stream.on('end', () => {
+        if (!passthrough.writableEnded) {
+          passthrough.emit('finishBuffering')
+          passthrough.end()
+        }
+      })
+      stream.on('error', (err) => {
+        const streamError = err instanceof Error ? err : new Error(String(err))
+        if (!passthrough.destroyed) passthrough.destroy(streamError)
+      })
+
+      logger('debug', 'Tidal', `Streaming ${decodedTrack.title} directly`)
+      return { stream: passthrough }
+    } catch (error) {
+      const message = this.getErrorMessage(error)
+      logger(
+        'error',
+        'Tidal',
+        `loadStream error for ${decodedTrack.title}: ${message}`
+      )
+      return { exception: { message, severity: 'fault' } }
+    }
+  }
+
+  private async resolveTrack(id: string): Promise<SourceResult> {
+    const data = await this.getJson(`tracks/${id}`)
+    if (!data) return { loadType: 'empty', data: {} }
+
+    const track = this.buildTrack(data)
+    if (!track) return { loadType: 'empty', data: {} }
+    return { loadType: 'track', data: track }
+  }
+
+  private async resolveAlbum(id: string): Promise<SourceResult> {
+    const albumData = await this.getJson(`albums/${id}`)
+    const tracksData = await this.getJson(`albums/${id}/tracks`, { limit: 100 })
+    const items = this.asArrayRecords(tracksData?.items)
+    if (!albumData || items.length === 0) return { loadType: 'empty', data: {} }
+
+    const tracks = items
+      .map((item) => this.buildTrack(item))
+      .filter(
+        (
+          item
+        ): item is {
+          encoded: string
+          info: TrackInfo
+          pluginInfo: Record<string, unknown>
+        } => item !== null
+      )
+
+    const albumArtist = this.asRecord(albumData.artist)
+    const albumCover = this.asString(albumData.cover)
+
+    return {
+      loadType: 'playlist',
+      data: {
+        info: {
+          name: this.asString(albumData.title) || 'Unknown Album',
+          selectedTrack: 0
+        },
+        tracks,
+        pluginInfo: {
+          type: 'album',
+          identifier: id,
+          url: `https://tidal.com/album/${id}`,
+          artworkUrl: albumCover ? this.buildImageUrl(albumCover, '1280x1280') : null,
+          author: this.asString(albumArtist?.name) ?? '',
+          authorUrl: this.asString(albumArtist?.url) ?? null,
+          totalTracks: this.asNumber(albumData.numberOfTracks) ?? tracks.length,
+          isPartial:
+            (this.asNumber(albumData.numberOfTracks) ?? tracks.length) >
+            tracks.length,
+          isAlbum: true,
+          createdAt: this.asString(albumData.releaseDate) ?? null
+        }
+      }
+    }
+  }
+
+  private async resolvePlaylist(id: string): Promise<SourceResult> {
+    const playlistData = await this.getJson(`playlists/${id}`)
+    const totalTracks = this.asNumber(playlistData?.numberOfTracks) ?? 0
+    if (!playlistData || totalTracks === 0)
+      return { loadType: 'empty', data: {} }
+
+    const firstPageData = await this.getJson(`playlists/${id}/tracks`, {
+      limit: 50,
+      offset: 0
+    })
+    const firstItems = this.asArrayRecords(firstPageData?.items)
+    if (firstItems.length === 0) return { loadType: 'empty', data: {} }
+
+    const allItems = [...firstItems]
+    const limit = 50
+
+    let pagesToFetch = Math.ceil(totalTracks / limit)
+    if (this.playlistLoadLimit > 0) {
+      pagesToFetch = Math.min(pagesToFetch, this.playlistLoadLimit)
+    }
+
+    const pageRequests: Array<Promise<Record<string, unknown> | null>> = []
+    for (let i = 1; i < pagesToFetch; i++) {
+      const offset = i * limit
+      pageRequests.push(
+        this.getJson(`playlists/${id}/tracks`, { limit, offset })
+      )
+    }
+
+    if (pageRequests.length > 0) {
+      const batchSize = this.playlistPageLoadConcurrency
+      for (let i = 0; i < pageRequests.length; i += batchSize) {
+        const batch = pageRequests.slice(i, i + batchSize)
+        try {
+          const results = await Promise.all(batch)
+          for (const page of results) {
+            allItems.push(...this.asArrayRecords(page?.items))
+          }
+        } catch (error) {
+          logger(
+            'warn',
+            'Tidal',
+            `Failed to fetch a batch of playlist pages: ${this.getErrorMessage(error)}`
+          )
+        }
+      }
+    }
+
+    const tracks = allItems
+      .map((item) => this.asRecord(item.item) || item)
+      .map((item) => this.buildTrack(item))
+      .filter(
+        (
+          item
+        ): item is {
+          encoded: string
+          info: TrackInfo
+          pluginInfo: Record<string, unknown>
+        } => item !== null
+      )
+
+    logger(
+      'info',
+      'Tidal',
+      `Loaded ${tracks.length} of ${totalTracks} tracks from playlist "${this.asString(playlistData.title) || 'Unknown Playlist'}".`
+    )
+
+    const playlistCreator = this.asRecord(playlistData.creator)
+
+    return {
+      loadType: 'playlist',
+      data: {
+        info: {
+          name: this.asString(playlistData.title) || 'Unknown Playlist',
+          selectedTrack: 0
+        },
+        tracks,
+        pluginInfo: {
+          type: 'playlist',
+          identifier: id,
+          url: `https://tidal.com/playlist/${id}`,
+          artworkUrl: this.getPlaylistCoverUrl(playlistData),
+          author: this.asString(playlistCreator?.name) ?? '',
+          createdAt: this.asString(playlistData.created) ?? null,
+          updatedAt: this.asString(playlistData.lastUpdated) ?? null,
+          totalTracks,
+          isPartial: totalTracks > tracks.length
+        }
+      }
+    }
+  }
+
+  private async resolveArtist(id: string): Promise<SourceResult> {
+    if (this.hifiApis.length === 0) {
+      logger(
+        'warn',
+        'Tidal',
+        `No hifi APIs configured, cannot load artist ${id}`
+      )
+      return { loadType: 'empty', data: {} }
+    }
+
+    const baseUrl = this.hifiApis[0]
+    if (!baseUrl) return { loadType: 'empty', data: {} }
+
+    logger('debug', 'Tidal', `Fetching artist data via hifi for: ${id}`)
+    const [infoRes, tracksRes] = await Promise.all([
+      http1makeRequest(`${baseUrl}/artist/?id=${id}`, {}),
+      http1makeRequest(`${baseUrl}/artist/?f=${id}&skip_tracks=true`, {})
+    ])
+
+    const tracksBody = this.asRecord(tracksRes.body)
+    const tracksList = this.asArrayRecords(tracksBody?.tracks)
+    if (
+      tracksRes.error ||
+      tracksRes.statusCode !== 200 ||
+      tracksList.length === 0
+    ) {
+      logger(
+        'warn',
+        'Tidal',
+        `hifi artist tracks fetch failed for ${id}: ${tracksRes.error || tracksRes.statusCode}`
+      )
+      return { loadType: 'empty', data: {} }
+    }
+
+    const infoBody = this.asRecord(infoRes.body)
+    const artist = this.asRecord(infoBody?.artist)
+    const name = this.asString(artist?.name) || `Artist ${id}`
+    const tracks = tracksList
+      .map((item) => this.buildTrack(item))
+      .filter(
+        (
+          item
+        ): item is {
+          encoded: string
+          info: TrackInfo
+          pluginInfo: Record<string, unknown>
+        } => item !== null
+      )
+
+    logger(
+      'debug',
+      'Tidal',
+      `Loaded ${tracks.length} tracks for artist "${name}"`
+    )
+    return {
+      loadType: 'playlist',
+      data: {
+        info: { name, selectedTrack: 0 },
+        tracks,
+        pluginInfo: {} as Record<string, unknown>
+      }
+    }
+  }
+
+  private async getJson(
+    endpoint: string,
+    params: Record<string, string | number> = {}
+  ): Promise<Record<string, unknown> | null> {
+    const url = new URL(`${API_BASE}${endpoint}`)
+    const queryParams = { ...params, countryCode: this.countryCode }
+
+    for (const [key, value] of Object.entries(queryParams)) {
+      url.searchParams.append(key, String(value))
+    }
+
+    const { body, error, statusCode } = await http1makeRequest(url.toString(), {
+      headers: {
+        'x-tidal-token': this.token || '',
+        'User-Agent': 'TIDAL/3704 CFNetwork/1220.1 Darwin/20.3.0'
+      }
+    })
+
+    if (error || statusCode !== 200) {
+      throw new Error(
+        `Failed to fetch from Tidal API: ${error || `Status ${statusCode}`}`
+      )
+    }
+
+    if (typeof body === 'string') {
+      try {
+        return this.asRecord(JSON.parse(body))
+      } catch {
+        return null
+      }
+    }
+
+    return this.asRecord(body)
+  }
+
+  private buildImageUrl(uuid: string, size: string): string {
+    return `https://resources.tidal.com/images/${uuid.replace(/-/g, '/')}/${size}.jpg`
+  }
+
+  private getPlaylistCoverUrl(playlist: Record<string, unknown>): string {
+    const square = this.asString(playlist.squareImage)
+    if (square) return this.buildImageUrl(square, '1080x1080')
+
+    const image = this.asString(playlist.image)
+    if (image) return this.buildImageUrl(image, '1080x720')
+
+    return ''
+  }
+
+  private buildTrack(item: Record<string, unknown>): {
+    encoded: string
+    info: TrackInfo
+    pluginInfo: Record<string, unknown>
+  } | null {
+    const idRaw = item.id
+    if (idRaw === undefined || idRaw === null) return null
+    const identifier = String(idRaw)
+
+    const artists = this.asArrayRecords(item.artists)
+      .map((artist) => this.asString(artist.name))
+      .filter((name): name is string => Boolean(name))
+
+    const album = this.asRecord(item.album)
+    const cover = this.asString(album?.cover)
+
+    const trackInfo: TrackInfo = {
+      identifier,
+      isSeekable: true,
+      author: artists.join(', ') || 'Unknown Artist',
+      length: (this.asNumber(item.duration) ?? 0) * 1000,
+      isStream: false,
+      position: 0,
+      title: this.asString(item.title) || 'Unknown Title',
+      uri:
+        this.asString(item.url) ||
+        `https://tidal.com/browse/track/${identifier}`,
+      artworkUrl: cover ? this.buildImageUrl(cover, '1280x1280') : null,
+      isrc: this.asString(item.isrc) || null,
+      sourceName: 'tidal'
+    }
+
+    const encodedInput: TrackEncodeInput = { ...trackInfo, details: [] }
+    return {
+      encoded: encodeTrack(encodedInput),
+      info: trackInfo,
+      pluginInfo: {} as Record<string, unknown> as Record<string, unknown>
+    }
+  }
+
+  private async getHifiStreamUrl(
+    trackId: string
+  ): Promise<{ url: string; quality: string; format: string } | null> {
+    if (this.hifiApis.length === 0) {
+      logger('warn', 'Tidal', 'No hifi APIs configured, skipping direct stream')
+      return null
+    }
+
+    for (const baseUrl of this.hifiApis) {
+      for (const quality of this.hifiQualities) {
+        const url = `${baseUrl}/track/?id=${trackId}&quality=${quality}`
+        logger('debug', 'Tidal', `Trying hifi: ${url}`)
+
+        try {
+          const { body, error, statusCode } = await http1makeRequest(url, {})
+          if (error || statusCode !== 200 || !body) {
+            logger(
+              'debug',
+              'Tidal',
+              `  ✗ ${quality} @ ${baseUrl} → ${error || statusCode}`
+            )
+            continue
+          }
+
+          const bodyObject = this.asRecord(body)
+          const data = this.asRecord(bodyObject?.data)
+          const rawManifest = this.asString(data?.manifest)
+          if (!rawManifest) {
+            logger(
+              'debug',
+              'Tidal',
+              `  ✗ ${quality} @ ${baseUrl} → no manifest field`
+            )
+            continue
+          }
+
+          const manifest = this.asRecord(
+            JSON.parse(Buffer.from(rawManifest, 'base64').toString('utf8'))
+          )
+          const urls = this.toStringArray(manifest?.urls)
+          const streamUrl = urls[0]
+          if (!streamUrl) {
+            logger(
+              'debug',
+              'Tidal',
+              `  ✗ ${quality} @ ${baseUrl} → no URL in manifest`
+            )
+            continue
+          }
+
+          const mimeType = this.asString(manifest?.mimeType) || ''
+          const format = mimeType.includes('flac') ? 'flac' : 'mp4'
+          const codecs = this.asString(manifest?.codecs) || 'unknown'
+          logger(
+            'debug',
+            'Tidal',
+            `  ✓ Direct stream: quality=${quality} format=${format} codec=${codecs} api=${baseUrl}`
+          )
+          return { url: streamUrl, quality, format }
+        } catch (error) {
+          logger(
+            'debug',
+            'Tidal',
+            `  ✗ ${quality} @ ${baseUrl} → ${this.getErrorMessage(error)}`
+          )
+        }
+      }
+    }
+
+    logger(
+      'warn',
+      'Tidal',
+      `All hifi APIs exhausted for track ${trackId}, will mirror`
+    )
+    return null
+  }
+
+  private extractSecondClientId(text: string): string | null {
+    const regex = /clientId\s*[:=]\s*"([^"]+)"/g
+    let count = 0
+
+    for (const match of text.matchAll(regex)) {
+      count += 1
+      if (count === 2) {
+        return match[1]
+          ? Buffer.from(match[1], 'utf16le').toString('utf16le')
+          : null
+      }
+    }
+
+    return null
+  }
+
+  private toTrackInfoArray(data: unknown): TrackInfo[] {
+    if (!Array.isArray(data)) return []
+
+    const tracks: TrackInfo[] = []
+    for (const item of data) {
+      const itemRecord = this.asRecord(item)
+      const info = this.asRecord(itemRecord?.info)
+      if (!info) continue
+
+      const identifier = this.asString(info.identifier)
+      const isSeekable = this.asBoolean(info.isSeekable)
+      const author = this.asString(info.author)
+      const length = this.asNumber(info.length)
+      const isStream = this.asBoolean(info.isStream)
+      const position = this.asNumber(info.position)
+      const title = this.asString(info.title)
+      const uri = this.asString(info.uri)
+      const sourceName = this.asString(info.sourceName)
+
+      if (
+        identifier === null ||
+        isSeekable === null ||
+        author === null ||
+        length === null ||
+        isStream === null ||
+        position === null ||
+        title === null ||
+        uri === null ||
+        sourceName === null
+      ) {
+        continue
+      }
+
+      tracks.push({
+        identifier,
+        isSeekable,
+        author,
+        length,
+        isStream,
+        position,
+        title,
+        uri,
+        artworkUrl: this.asString(info.artworkUrl) || null,
+        isrc: this.asString(info.isrc) || null,
+        sourceName
+      })
+    }
+
+    return tracks
+  }
+
+  private asRecord(value: unknown): Record<string, unknown> | null {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null
+  }
+
+  private asString(value: unknown): string | null {
+    return typeof value === 'string' ? value : null
+  }
+
+  private asNumber(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null
+  }
+
+  private asBoolean(value: unknown): boolean | null {
+    return typeof value === 'boolean' ? value : null
+  }
+
+  private asArrayRecords(value: unknown): Record<string, unknown>[] {
+    if (!Array.isArray(value)) return []
+    return value
+      .map((item) => this.asRecord(item))
+      .filter((item): item is Record<string, unknown> => item !== null)
+  }
+
+  private toStringArray(value: unknown): string[] {
+    if (!Array.isArray(value)) return []
+    return value.filter((item): item is string => typeof item === 'string')
+  }
+
+  private getErrorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
+  }
+}

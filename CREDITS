@@ -1,0 +1,24 @@
+MEOW MUSIC - CREDITS
+===================
+
+MEOW MUSIC is a Discord music bot built on the shoulders of these projects.
+We improved the code and added new features on top of them.
+
+NodeLink - audio server (Lavalink v4 compatible)
+  by PerformanC and contributors
+  https://github.com/PerformanC/NodeLink
+
+Kenium Music
+  by ToddyTheNoobDud and contributors
+  https://github.com/ToddyTheNoobDud/Kenium-Music
+
+Improvements and new features in this repository
+  - gapless playback and true crossfade transitions
+  - playback recovery and voice-session handling
+  - worker watchdog and per-guild isolation
+  - chunked HTTP streaming hardening (stall/trickle detection)
+  - official-audio-first autoplay and Smart Radio
+  - synced karaoke, playlists, dashboard and admin API
+
+Each upstream project keeps its own license; see its repository for details.
+This repository's own code is released under the MIT license (see LICENSE).

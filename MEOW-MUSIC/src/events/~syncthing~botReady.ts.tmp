@@ -1,0 +1,648 @@
+import { createEvent } from 'seyfert'
+import {
+  resumeSavedPlayback,
+  savePlaybackNow,
+  startPlaybackAutoSave
+} from '../shared/playbackPersistence.ts'
+import {
+  type createPlayerConnection,
+  ensureAquaInitialized,
+  ensurePlayerConnected
+} from '../shared/player.ts'
+import { updatePresence } from '../shared/presence.ts'
+import { isSupportedVoiceChannelType } from '../shared/voiceLifecycle.ts'
+import {
+  clearBackoff,
+  noteFailure,
+  shouldAttempt
+} from '../shared/watchdogBackoff.ts'
+import { getSettingsCollection } from '../utils/db.ts'
+import {
+  disable247Sync,
+  getAll247Settings,
+  purgeInvalidSettings,
+  updateGuildSettingsSync
+} from '../utils/db_helper.ts'
+import { refresh247Cache, registerVoiceManager } from './voiceStateUpdate.ts'
+
+const NICKNAME_SUFFIX = ' [24/7]'
+const BATCH_SIZE = 5
+const BATCH_DELAY = 1000
+const STARTUP_DELAY = 12000
+const PURGE_DELAY = 6000
+const AQUA_RETRY_DELAY = 30000
+const WATCHDOG_INTERVAL = 45000
+
+type LoggerLike = {
+  info: (...args: unknown[]) => void
+  warn: (...args: unknown[]) => void
+  error: (...args: unknown[]) => void
+}
+
+type ManagedPlayerLike = {
+  destroy?: () => unknown
+  destroyed?: boolean
+  connected?: boolean
+  voiceChannel?: string | null
+  deaf?: boolean
+  mute?: boolean
+  connect?: (options: {
+    guildId: string
+    voiceChannel: string
+    deaf?: boolean
+    mute?: boolean
+  }) => unknown
+}
+
+type GuildMemberLike = {
+  nickname?: string | null
+  user?: { username?: string | null }
+  edit?: (options: { nick: string }) => Promise<unknown>
+}
+
+type ChannelLike = {
+  type?: number
+}
+
+type GuildLike = {
+  name?: string
+  members?: {
+    me?: GuildMemberLike
+  }
+  channels: {
+    fetch: (channelId: string) => Promise<ChannelLike | null>
+  }
+}
+
+type SettingsLike = {
+  _id?: string
+  guildId?: string
+  voiceChannelId?: string | null
+  textChannelId?: string | null
+  twentyFourSevenEnabled?: boolean
+}
+
+type DiscordApiErrorLike = {
+  body?: { code?: unknown }
+  response?: { code?: unknown }
+  metadata?: {
+    response?: { code?: unknown }
+    code?: unknown
+    detail?: unknown
+  }
+  message?: unknown
+  code?: unknown
+}
+
+type BotReadyClient = Parameters<typeof updatePresence>[0] &
+  Parameters<typeof createPlayerConnection>[0] & {
+    botId?: string
+    aqua: Parameters<typeof createPlayerConnection>[0]['aqua'] & {
+      initiated?: boolean
+      leastUsedNodes?: unknown[]
+      savePlayer?: (filePath?: string) => Promise<void>
+      loadPlayers?: (filePath?: string) => Promise<void>
+      players?: {
+        get: (guildId: string) => ManagedPlayerLike | undefined
+        values?: () => Iterable<unknown>
+      }
+      init: (botId: string) => Promise<unknown>
+    }
+    logger: LoggerLike
+    guilds: {
+      fetch: (guildId: string) => Promise<unknown>
+    }
+  }
+
+let settingsCollection: ReturnType<typeof getSettingsCollection> | null = null
+let clientInstance: BotReadyClient | null = null
+let autoJoinStarted = false
+let autoJoinRetryTimer: NodeJS.Timeout | null = null
+let autoJoinRetryCount = 0
+let aquaRetryTimer: NodeJS.Timeout | null = null
+let watchdogTimer: NodeJS.Timeout | null = null
+const watchdogWarned = new Set<string>()
+
+const extractDiscordApiCode = (err: DiscordApiErrorLike): number | null => {
+  const candidates = [
+    err?.body?.code,
+    err?.response?.code,
+    err?.metadata?.response?.code,
+    err?.metadata?.code
+  ]
+
+  for (const candidate of candidates) {
+    const value = Number(candidate)
+    if (Number.isFinite(value)) return value
+  }
+
+  const text = String(err?.metadata?.detail || err?.message || err?.code || '')
+  const directMatch = text.match(/\b(10003|10004|50001|50013)\b/)
+  if (directMatch?.[1]) return Number(directMatch[1])
+
+  const suffixMatch = String(err?.code || '').match(/_(\d{5})$/)
+  if (suffixMatch?.[1]) return Number(suffixMatch[1])
+
+  return null
+}
+
+const getSettings = () => {
+  if (!settingsCollection) settingsCollection = getSettingsCollection()
+  return settingsCollection
+}
+
+const hasReadyAqua = (client: BotReadyClient) =>
+  !!(
+    client.aqua?.initiated &&
+    Array.isArray(client.aqua?.leastUsedNodes) &&
+    client.aqua.leastUsedNodes.length > 0
+  )
+
+const updateNickname = async (guild: {
+  members?: { me?: GuildMemberLike }
+}) => {
+  const botMember = guild.members?.me
+  if (!botMember) return
+
+  const currentNick = botMember.nickname || botMember.user?.username || ''
+  if (currentNick.includes(NICKNAME_SUFFIX)) return
+
+  try {
+    await botMember.edit?.({ nick: currentNick + NICKNAME_SUFFIX })
+  } catch {}
+}
+
+const disable247ForGuild = async (guildId: string, reason: string) => {
+  try {
+    if (guildId && /^\d+$/.test(guildId)) {
+      disable247Sync(guildId, reason)
+    }
+
+    // Never cut audio that is currently playing: leave the player in place and
+    // let the normal queue/leave lifecycle handle it.
+    const player = clientInstance?.aqua?.players?.get(guildId) as
+      | (ManagedPlayerLike & {
+          playing?: boolean
+          paused?: boolean
+          current?: unknown
+        })
+      | undefined
+    const busy = player?.playing === true || Boolean(player?.current)
+    if (player && !busy) player.destroy?.()
+
+    clientInstance?.logger?.info(
+      `[24/7] Disabled for guild ${guildId}: ${reason}${busy ? ' (kept active player)' : ''}`
+    )
+  } catch (err) {
+    clientInstance?.logger?.error(`[24/7] Disable failed for ${guildId}:`, err)
+  }
+}
+
+const clearInvalidTextChannel = async (
+  guildId: string,
+  textChannelId: string
+) => {
+  try {
+    updateGuildSettingsSync(guildId, { textChannelId: null })
+    clientInstance?.logger?.info(
+      `[24/7] Cleared invalid text channel ${textChannelId} for guild ${guildId}.`
+    )
+  } catch (err) {
+    clientInstance?.logger?.error(
+      `[24/7] Failed to clear text channel ${textChannelId} for ${guildId}:`,
+      err
+    )
+  }
+}
+
+/**
+ * Rejoins one 24/7 guild. Returns `false` when the guild was left out of voice for
+ * a retryable reason (Discord hiccup, channel not reachable, Aqua not ready), so the
+ * startup pass knows the pass did not actually succeed.
+ */
+const processGuild = async (client: BotReadyClient, settings: SettingsLike) => {
+  const guildId = String(settings._id || settings.guildId || '')
+  if (!guildId) return false
+
+  const voiceChannelId = settings.voiceChannelId
+  const textChannelId = settings.textChannelId || null
+
+  if (!voiceChannelId) {
+    await disable247ForGuild(guildId, 'missing voice channel id')
+    return false
+  }
+
+  const guild = await client.guilds.fetch(guildId).catch((err: unknown) => {
+    const apiCode = extractDiscordApiCode(err as DiscordApiErrorLike)
+    if (apiCode === 10004) {
+      client.logger.warn(
+        `[24/7] Guild ${guildId} no longer exists (${apiCode}). Removing invalid 24/7 settings.`
+      )
+      void disable247ForGuild(guildId, `Guild fetch failed ${apiCode}`).catch(
+        () => {}
+      )
+      return null
+    }
+
+    client.logger.warn(
+      `[24/7] Failed to fetch guild ${guildId}${
+        apiCode ? ` (${apiCode})` : ''
+      }: ${err instanceof Error ? err.message : String(err)}. Will retry.`
+    )
+    return null
+  })
+
+  // Guild 10004 permanently disables 24/7; anything else is retryable.
+  if (!guild) return false
+  const guildLike = guild as GuildLike
+
+  const [voiceChannel, textChannel] = await Promise.all([
+    guildLike.channels.fetch(voiceChannelId).catch(() => null),
+    textChannelId
+      ? guildLike.channels.fetch(textChannelId).catch(() => null)
+      : null
+  ])
+
+  if (!voiceChannel || !isSupportedVoiceChannelType(voiceChannel.type)) {
+    // Do not disable 24/7 for a transient fetch failure. Keep the saved
+    // settings so the watchdog can retry once Discord answers properly.
+    if (!watchdogWarned.has(guildId)) {
+      watchdogWarned.add(guildId)
+      client.logger.warn(
+        `[24/7] ${guildLike.name} (${guildId}): Voice channel ${voiceChannelId} is not reachable yet. Will retry.`
+      )
+    }
+    return false
+  }
+  watchdogWarned.delete(guildId)
+
+  const validTextTypes = [0, 5, 10, 11, 12]
+  const canUseText =
+    !!textChannel &&
+    !!textChannelId &&
+    validTextTypes.includes(textChannel.type ?? -1)
+  if (textChannelId && !canUseText) {
+    client.logger.warn(
+      `[24/7] ${guildLike.name} (${guildId}): Text channel ${textChannelId} is invalid/missing. Proceeding with voice only.`
+    )
+    await clearInvalidTextChannel(guildId, textChannelId)
+  }
+
+  if (!hasReadyAqua(client)) {
+    client.logger.warn(
+      `[24/7] Skipping rejoin for ${guildId}: Aqua is not connected to any node yet.`
+    )
+    return false
+  }
+
+  await Promise.all([
+    Promise.resolve(
+      ensure247Player(
+        client,
+        guildId,
+        voiceChannelId,
+        canUseText ? textChannelId : null
+      )
+    ),
+    updateNickname(guildLike)
+  ])
+  return true
+}
+
+/**
+ * Runs one guild, swallowing its errors (and a reported `false` outcome).
+ *
+ * A single guild throwing (a Discord API error, a missing channel, a broken
+ * player) used to abort the whole startup pass — and because `autoJoinStarted`
+ * was already set, no guild after it was ever retried. Exported so the behaviour
+ * can be tested.
+ */
+export const processGuildSafely = async (
+  settings: SettingsLike,
+  run: (settings: SettingsLike) => Promise<boolean | undefined>,
+  onError?: (error: unknown, settings: SettingsLike) => void
+): Promise<{ ok: boolean }> => {
+  try {
+    // `undefined` means "ran fine" for callers that do not report a result.
+    const result = await run(settings)
+    return { ok: result !== false }
+  } catch (error) {
+    onError?.(error, settings)
+    return { ok: false }
+  }
+}
+
+const AUTO_JOIN_RETRY_DELAY = 15_000
+const AUTO_JOIN_RETRY_MAX = 8
+
+/** Clears the one-shot startup join guards (restart / test hook). */
+export const resetAutoJoinState = () => {
+  autoJoinStarted = false
+  autoJoinRetryCount = 0
+  if (autoJoinRetryTimer) {
+    clearTimeout(autoJoinRetryTimer)
+    autoJoinRetryTimer = null
+  }
+}
+
+/** Retries the startup pass until NodeLink is ready (then the watchdog owns it). */
+const scheduleAutoJoinRetry = (client: BotReadyClient, reason: string) => {
+  if (autoJoinRetryTimer) return
+  if (autoJoinRetryCount >= AUTO_JOIN_RETRY_MAX) {
+    client.logger.warn(
+      `[24/7] ${reason} Giving up after ${AUTO_JOIN_RETRY_MAX} attempts; the watchdog will keep retrying.`
+    )
+    return
+  }
+  autoJoinRetryCount++
+  client.logger.warn(
+    `[24/7] ${reason} Retrying in ${AUTO_JOIN_RETRY_DELAY / 1000}s (attempt ${autoJoinRetryCount}/${AUTO_JOIN_RETRY_MAX}).`
+  )
+  autoJoinRetryTimer = setTimeout(() => {
+    autoJoinRetryTimer = null
+    void processAutoJoin(client).catch((error) => {
+      client.logger.warn('[24/7] Auto-join retry failed:', error)
+    })
+  }, AUTO_JOIN_RETRY_DELAY)
+  autoJoinRetryTimer.unref?.()
+}
+
+export const processAutoJoin = async (client: BotReadyClient) => {
+  if (autoJoinStarted) return
+  if (!hasReadyAqua(client)) {
+    /*
+     * NodeLink's node can finish connecting after this pass is triggered. Without
+     * a follow-up timer the only other caller is the 45 s watchdog, so the bot sat
+     * out of voice until then — or forever if the watchdog itself was unhealthy.
+     */
+    scheduleAutoJoinRetry(client, 'NodeLink not ready yet.')
+    return
+  }
+  autoJoinRetryCount = 0
+  autoJoinStarted = true
+  client.logger.info('[24/7] Scanning database for 24/7 guilds...')
+
+  const enabled = getSettings().find(
+    {
+      twentyFourSevenEnabled: true,
+      voiceChannelId: { $ne: null }
+    },
+    {
+      fields: [
+        '_id',
+        'guildId',
+        'voiceChannelId',
+        'textChannelId',
+        'twentyFourSevenEnabled'
+      ]
+    }
+  ) as SettingsLike[]
+
+  if (!enabled?.length) {
+    client.logger.info('[24/7] No guilds found to rejoin.')
+    return
+  }
+
+  client.logger.info(
+    `[24/7] Found ${enabled.length} guilds. Preparing to rejoin...`
+  )
+
+  let processed = 0
+  let failed = 0
+
+  for (let i = 0; i < enabled.length; i += BATCH_SIZE) {
+    const batch = enabled.slice(i, i + BATCH_SIZE)
+    client.logger.info(
+      `[24/7] Processing batch ${Math.floor(i / BATCH_SIZE) + 1}...`
+    )
+
+    for (const settings of batch) {
+      // One broken guild must never stop the rest from rejoining.
+      const { ok } = await processGuildSafely(
+        settings,
+        (entry) => processGuild(client, entry),
+        (error, entry) => {
+          client.logger.error(
+            `[24/7] Guild ${String(entry._id || entry.guildId || '?')} failed to rejoin:`,
+            error instanceof Error ? error.message : error
+          )
+        }
+      )
+      if (ok) processed++
+      else failed++
+    }
+
+    if (i + BATCH_SIZE < enabled.length) {
+      await new Promise((resolve) => setTimeout(resolve, BATCH_DELAY))
+    }
+  }
+
+  client.logger.info(
+    `[24/7] Startup auto-join process finished (${processed}/${enabled.length} processed${
+      failed > 0 ? `, ${failed} failed` : ''
+    }).`
+  )
+
+  /*
+   * If the pass failed entirely (NodeLink not ready, Discord hiccup) allow one
+   * more attempt instead of staying "started" forever. The watchdog also retries
+   * every WATCHDOG_INTERVAL, so this is only a faster first recovery.
+   */
+  if (processed === 0 && failed > 0) {
+    autoJoinStarted = false
+    scheduleAutoJoinRetry(client, 'Every guild failed to rejoin.')
+  }
+}
+const ensure247Player = (
+  client: BotReadyClient,
+  guildId: string,
+  voiceChannelId: string,
+  textChannelId?: string | null
+): boolean =>
+  ensurePlayerConnected(client, {
+    guildId,
+    voiceChannel: voiceChannelId,
+    ...(textChannelId ? { textChannel: textChannelId } : {})
+  })
+
+/*
+ * `connected` alone is not a health signal, so a guild whose voice session never
+ * comes up is retried. Retrying every tick forever would hammer Discord, so each
+ * guild backs off while it keeps failing and resets as soon as it is healthy.
+ */
+const run247Watchdog = async (client: BotReadyClient) => {
+  if (!hasReadyAqua(client)) return
+
+  const settings = getAll247Settings()
+  if (!settings.length) return
+
+  const now = Date.now()
+
+  for (const entry of settings) {
+    const guildId = String(entry.guildId)
+    if (!guildId || !entry.voiceChannelId) continue
+
+    const players = client.aqua?.players
+    const player =
+      typeof players?.get === 'function' ? players.get(guildId) : undefined
+    /*
+     * `connected` alone is not a health signal: a player restored by Aqualink's
+     * autoResume can claim `connected: true` after a restart with no live voice
+     * session. Require a real session id before skipping the guild, otherwise the
+     * watchdog considers it healthy forever and never rejoins.
+     */
+    const sessionId = (
+      player as
+        | { connection?: { sessionId?: string | null } }
+        | null
+        | undefined
+    )?.connection?.sessionId
+    const healthy = Boolean(
+      player && !player.destroyed && player.connected && sessionId
+    )
+
+    if (healthy) {
+      clearBackoff(guildId)
+      continue
+    }
+
+    if (!shouldAttempt(guildId, now)) continue
+
+    ensure247Player(
+      client,
+      guildId,
+      entry.voiceChannelId,
+      entry.textChannelId ?? null
+    )
+
+    const { attempts, delayMs } = noteFailure(guildId, now, WATCHDOG_INTERVAL)
+    if (attempts === 1) {
+      client.logger.info(
+        `[24/7] Watchdog re-joined ${guildId} (${
+          player ? 'reconnected' : 'recreated'
+        }).`
+      )
+    } else {
+      client.logger.warn(
+        `[24/7] Watchdog retry #${attempts} for ${guildId}; next attempt in ${Math.round(
+          delayMs / 1000
+        )}s.`
+      )
+    }
+  }
+}
+
+const start247Watchdog = (client: BotReadyClient) => {
+  if (watchdogTimer) return
+  watchdogTimer = setInterval(() => {
+    void run247Watchdog(client).catch((err) =>
+      client.logger.warn('[24/7] Watchdog error:', err)
+    )
+  }, WATCHDOG_INTERVAL)
+  watchdogTimer.unref?.()
+  // Run one pass shortly after startup as well.
+  setTimeout(() => {
+    void run247Watchdog(client).catch(() => {})
+  }, 5000).unref?.()
+}
+
+const scheduleAquaRetry = (client: BotReadyClient) => {
+  if (aquaRetryTimer) clearTimeout(aquaRetryTimer)
+  aquaRetryTimer = setTimeout(() => {
+    aquaRetryTimer = null
+    void tryInitAqua(client).catch(() => {})
+  }, AQUA_RETRY_DELAY)
+  aquaRetryTimer.unref?.()
+}
+
+/**
+ * Replays the session saved by the previous process, then arms the periodic
+ * save. Runs once per boot; a second call is ignored.
+ */
+let sessionResumeStarted = false
+const startSessionResume = (client: BotReadyClient) => {
+  if (sessionResumeStarted) return
+  sessionResumeStarted = true
+  void resumeSavedPlayback(
+    client.aqua as unknown as Parameters<typeof resumeSavedPlayback>[0],
+    (message) => client.logger.info(message)
+  )
+    .then(async () => {
+      // `loadPlayers` empties the file after a good load, so write the restored
+      // session back immediately: a second crash before the first periodic save
+      // would otherwise come back to nothing.
+      await savePlaybackNow(client.aqua as never)
+      startPlaybackAutoSave(client.aqua as never)
+    })
+    .catch(() => startPlaybackAutoSave(client.aqua as never))
+}
+
+const tryInitAqua = async (client: BotReadyClient) => {
+  if (!client.botId) return false
+  if (hasReadyAqua(client)) return true
+
+  const ready = await ensureAquaInitialized(
+    client as unknown as Parameters<typeof ensureAquaInitialized>[0]
+  )
+  if (ready) {
+    client.logger.info('[NodeLink] Connected to NodeLink node(s).')
+
+    /*
+     * Replay the last run before the 24/7 rejoin creates fresh players, so the
+     * restored track keeps its position and its card channel. Not awaited: track
+     * re-resolution goes over the network and must not delay the ready handler.
+     */
+    startSessionResume(client)
+
+    if (!autoJoinStarted) {
+      setTimeout(() => {
+        void processAutoJoin(client).catch(() => {})
+      }, STARTUP_DELAY)
+    }
+    start247Watchdog(client)
+    return true
+  }
+
+  client.logger.warn(
+    `[Aqua] Init failed. Retrying in ${AQUA_RETRY_DELAY / 1000}s.`
+  )
+  scheduleAquaRetry(client)
+  return false
+}
+
+export default createEvent({
+  data: { once: true, name: 'botReady' },
+  run: async (user, client) => {
+    const readyClient = client as unknown as BotReadyClient
+    clientInstance = readyClient
+    if (!readyClient.botId) readyClient.botId = user.id
+
+    try {
+      registerVoiceManager(readyClient as any)
+    } catch {}
+    try {
+      refresh247Cache()
+    } catch {}
+
+    await tryInitAqua(readyClient)
+    updatePresence(readyClient)
+    readyClient.logger.info(`${user.username} is ready`)
+
+    setTimeout(async () => {
+      const purged = await purgeInvalidSettings()
+      if (purged > 0) {
+        readyClient.logger.info(
+          `[24/7] Purged ${purged} malformed guild settings from database.`
+        )
+      }
+    }, PURGE_DELAY)
+
+    if (hasReadyAqua(readyClient)) {
+      startSessionResume(readyClient)
+      setTimeout(() => {
+        void processAutoJoin(readyClient).catch(() => {})
+      }, STARTUP_DELAY)
+      start247Watchdog(readyClient)
+    }
+  }
+})

@@ -1,0 +1,148 @@
+import { SAMPLE_RATE } from '../../constants.ts'
+import type { FilterSettings } from '../../typings/playback/filters.types.ts'
+import { FLOAT32_HEADROOM_CAPABILITIES } from '../processing/audioContract.ts'
+import { AnimatableFilter } from './AnimatableFilter.ts'
+import { Float64DelayLine } from './dsp/float64Delay.ts'
+
+const CHANNELS = 2
+const MAX_DELAY_MS = 2000
+const bufferSize = Math.ceil((SAMPLE_RATE * MAX_DELAY_MS) / 1000)
+
+export default class Echo extends AnimatableFilter {
+  public override audioCapabilities = FLOAT32_HEADROOM_CAPABILITIES
+  public priority = 10
+  private delayLineL: Float64DelayLine
+  private delayLineR: Float64DelayLine
+  private delay = 0
+  private feedback = 0
+  private mix = 0
+  private alpha = 0
+
+  constructor() {
+    super()
+    this.delayLineL = new Float64DelayLine(bufferSize)
+    this.delayLineR = new Float64DelayLine(bufferSize)
+  }
+
+  public override update(settings: FilterSettings): void {
+    const e = settings?.echo || {}
+    const isDisabled = (e as Record<string, unknown>)._disabled === true
+
+    this.delay = Math.max(0, Math.min(e.delay || 0, MAX_DELAY_MS))
+    this.feedback = Math.max(0, Math.min(e.feedback || 0, 1.0))
+    this.mix = Math.max(0, Math.min(e.mix || 0, 1.0))
+
+    const isActive = this.delay > 0 && this.mix > 0
+    const targetAlpha = isDisabled ? 0.0 : isActive ? 1.0 : 0.0
+
+    super.applyAnimatedUpdate(
+      {
+        echo: {
+          alpha: targetAlpha,
+          transition: e.transition
+        }
+      },
+      'echo',
+      { alpha: 0.0 }
+    )
+  }
+
+  protected override onConfigChanged(config: Record<string, number>): void {
+    this.alpha = config.alpha ?? 0
+  }
+
+  protected override isConfigActive(config?: Record<string, number>): boolean {
+    const a = config ? config.alpha : this.alpha
+    return (a ?? 0) > 0.001
+  }
+
+  public override process(chunk: Buffer): Buffer {
+    super.processAnimation(SAMPLE_RATE, chunk.length, CHANNELS)
+
+    if (this.alpha <= 0.001) {
+      return chunk
+    }
+
+    const alpha = this.alpha
+    const delaySamples = (this.delay * SAMPLE_RATE) / 1000
+    const fb = this.feedback
+    const wet = this.mix
+    const dry = 1 - wet
+
+    for (let i = 0; i < chunk.length; i += 4) {
+      const inL = chunk.readInt16LE(i)
+      const inR = chunk.readInt16LE(i + 2)
+
+      const delL = this.delayLineL.read(delaySamples)
+      const delR = this.delayLineR.read(delaySamples)
+
+      const fbL = inL + delL * fb
+      const fbR = inR + delR * fb
+      this.delayLineL.write(fbL > 65534 ? 65534 : Math.max(fbL, -65534))
+      this.delayLineR.write(fbR > 65534 ? 65534 : Math.max(fbR, -65534))
+
+      const echoL = inL * dry + delL * wet
+      const echoR = inR * dry + delR * wet
+
+      let outL = inL + alpha * (echoL - inL)
+      let outR = inR + alpha * (echoR - inR)
+
+      if (outL > 28000 || outL < -28000) {
+        const absL = outL < 0 ? -outL : outL
+        const over = (absL - 28000) / 4767
+        outL = (outL < 0 ? -1 : 1) * (28000 + 4767 * (over / (1 + over)))
+      }
+      if (outR > 28000 || outR < -28000) {
+        const absR = outR < 0 ? -outR : outR
+        const over = (absR - 28000) / 4767
+        outR = (outR < 0 ? -1 : 1) * (28000 + 4767 * (over / (1 + over)))
+      }
+
+      chunk.writeInt16LE(
+        outL < -32768 ? -32768 : outL > 32767 ? 32767 : (outL + 0.5) | 0,
+        i
+      )
+      chunk.writeInt16LE(
+        outR < -32768 ? -32768 : outR > 32767 ? 32767 : (outR + 0.5) | 0,
+        i + 2
+      )
+    }
+
+    return chunk
+  }
+
+  public processFloat32(chunk: Buffer): Buffer {
+    if (chunk.length % 8 !== 0)
+      throw new RangeError(
+        'Echo Float32 input must contain complete stereo frames'
+      )
+    super.processAnimation(SAMPLE_RATE, chunk.length, CHANNELS, 'f32le')
+    if (this.alpha <= 0.001) return chunk
+    const delaySamples = (this.delay * SAMPLE_RATE) / 1000
+    const dry = 1 - this.mix
+    for (let i = 0; i < chunk.length; i += 8) {
+      const inL = chunk.readFloatLE(i)
+      const inR = chunk.readFloatLE(i + 4)
+      const delL = this.delayLineL.read(delaySamples)
+      const delR = this.delayLineR.read(delaySamples)
+      this.delayLineL.write(inL + delL * this.feedback)
+      this.delayLineR.write(inR + delR * this.feedback)
+      const echoL = inL * dry + delL * this.mix
+      const echoR = inR * dry + delR * this.mix
+      chunk.writeFloatLE(inL + this.alpha * (echoL - inL), i)
+      chunk.writeFloatLE(inR + this.alpha * (echoR - inR), i + 4)
+    }
+    return chunk
+  }
+
+  public override flush(): Buffer {
+    this.delayLineL.clear()
+    this.delayLineR.clear()
+    return Buffer.alloc(0)
+  }
+
+  public destroy(): void {
+    this.delayLineL.destroy()
+    this.delayLineR.destroy()
+  }
+}

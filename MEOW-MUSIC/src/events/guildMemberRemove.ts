@@ -1,0 +1,9 @@
+import { createEvent } from 'seyfert'
+import { state } from '../shared/botState.ts'
+
+export default createEvent({
+  data: { name: 'guildMemberRemove' },
+  run: () => {
+    state.cachedUserCount = Math.max(0, state.cachedUserCount - 1)
+  }
+})

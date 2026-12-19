@@ -1,0 +1,159 @@
+import type {
+  SpotifyCanvasArtist,
+  SpotifyCanvasDecodedResponse,
+  SpotifyCanvasEntry,
+  SpotifyCanvasFetchResult,
+  SpotifyCanvasVarintResult
+} from '../typings/modules/spotifyCanvas.types.ts'
+
+function readVarint(buffer: Buffer, offset: number): SpotifyCanvasVarintResult {
+  let val = 0
+  let shift = 0
+  let byte = 0
+  let current = offset
+
+  do {
+    if (current >= buffer.length) throw new Error('Varint out of bounds')
+    byte = buffer[current] ?? 0
+    current += 1
+    val |= (byte & 127) << shift
+    shift += 7
+  } while (byte & 128)
+
+  return { val, next: current }
+}
+
+function skipField(buffer: Buffer, offset: number, wireType: number): number {
+  if (wireType === 0) return readVarint(buffer, offset).next
+  if (wireType === 1) return offset + 8
+  if (wireType === 5) return offset + 4
+  throw new Error(`Unsupported wire type: ${wireType}`)
+}
+
+function* lengthDelimitedFields(buffer: Buffer): Generator<[number, Buffer]> {
+  let offset = 0
+  while (offset < buffer.length) {
+    try {
+      const key = readVarint(buffer, offset)
+      const wireType = key.val & 7
+      if (wireType !== 2) {
+        offset = skipField(buffer, key.next, wireType)
+        continue
+      }
+
+      const len = readVarint(buffer, key.next)
+      if (len.val < 0) return
+      offset = len.next + len.val
+      yield [key.val >>> 3, buffer.subarray(len.next, offset)]
+    } catch {
+      return
+    }
+  }
+}
+
+function decodeArtist(buffer: Buffer): SpotifyCanvasArtist {
+  const artist: SpotifyCanvasArtist = {
+    artistUri: '',
+    artistName: '',
+    artistImgUrl: ''
+  }
+
+  for (const [fieldNumber, valBuf] of lengthDelimitedFields(buffer)) {
+    switch (fieldNumber) {
+      case 1:
+        artist.artistUri = valBuf.toString('utf8')
+        break
+      case 2:
+        artist.artistName = valBuf.toString('utf8')
+        break
+      case 3:
+        artist.artistImgUrl = valBuf.toString('utf8')
+        break
+    }
+  }
+
+  return artist
+}
+
+function decodeCanvas(buffer: Buffer): SpotifyCanvasEntry {
+  const canvas: SpotifyCanvasEntry = {
+    id: '',
+    canvasUrl: '',
+    trackUri: '',
+    artist: {
+      artistUri: '',
+      artistName: '',
+      artistImgUrl: ''
+    },
+    canvasUri: ''
+  }
+
+  for (const [fieldNumber, valBuf] of lengthDelimitedFields(buffer)) {
+    switch (fieldNumber) {
+      case 1:
+        canvas.id = valBuf.toString('utf8')
+        break
+      case 2:
+        canvas.canvasUrl = valBuf.toString('utf8')
+        break
+      case 5:
+        canvas.trackUri = valBuf.toString('utf8')
+        break
+      case 6:
+        canvas.artist = decodeArtist(valBuf)
+        break
+      case 11:
+        canvas.canvasUri = valBuf.toString('utf8')
+        break
+    }
+  }
+
+  return canvas
+}
+
+function decodeCanvasResponse(buffer: Buffer): SpotifyCanvasDecodedResponse {
+  const canvases: SpotifyCanvasEntry[] = []
+  for (const [fieldNumber, value] of lengthDelimitedFields(buffer)) {
+    if (fieldNumber === 1) canvases.push(decodeCanvas(value))
+  }
+  return { canvasesList: canvases }
+}
+
+export async function fetchCanvas(
+  trackUri: string,
+  token: string
+): Promise<SpotifyCanvasFetchResult | null> {
+  try {
+    const trackUriBuf = Buffer.from(trackUri)
+    const trackBuf = Buffer.concat([
+      Buffer.from([0x0a, trackUriBuf.length]),
+      trackUriBuf
+    ])
+    const requestBuf = Buffer.concat([
+      Buffer.from([0x0a, trackBuf.length]),
+      trackBuf
+    ])
+
+    const res = await fetch(
+      'https://spclient.wg.spotify.com/canvaz-cache/v0/canvases',
+      {
+        method: 'POST',
+        body: requestBuf,
+        headers: {
+          Accept: 'application/protobuf',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': 'Spotify/9.0.34.593 iOS/18.4 (iPhone15,3)',
+          Authorization: `Bearer ${token}`
+        }
+      }
+    )
+
+    if (!res.ok) return null
+
+    const arrayBuffer = await res.arrayBuffer()
+    const buffer = Buffer.from(arrayBuffer)
+    return { data: decodeCanvasResponse(buffer) }
+  } catch {
+    return null
+  }
+}

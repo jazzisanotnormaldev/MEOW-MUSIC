@@ -1,0 +1,268 @@
+import { Cooldown } from '@slipher/cooldown'
+import {
+  Command,
+  type CommandContext,
+  createAttachmentOption,
+  Declare,
+  Embed,
+  Middlewares,
+  Options
+} from 'seyfert'
+import { isExpiredInteraction } from '../shared/errorGuard.ts'
+import { fetchImportFile, ImportFileError } from '../shared/importFile.ts'
+import { rankSearchTracks } from '../shared/playback.ts'
+import { clearAutoplaySuppression } from '../shared/playbackIntent.ts'
+import {
+  buildTrackResolveQueries,
+  type PlaylistFileTrack,
+  parsePlaylistFile
+} from '../shared/playlist_format.ts'
+import {
+  durationsMatch,
+  isSpotifyTrack,
+  pickSpotifyMatch,
+  resolveSpotifyTrack
+} from '../shared/spotifyMatch.ts'
+import { getContextLanguage } from '../utils/i18n.ts'
+import { safeDefer } from '../utils/interactions.ts'
+
+@Cooldown.user(1000 * 60, { uses: 2 })
+
+@Declare({
+  name: 'import',
+  description: 'Import a queue from a file (txt, pdf)'
+})
+@Options({
+  file: createAttachmentOption({
+    description: 'The file to import',
+    required: true
+  })
+})
+@Middlewares(['checkVoice', 'cooldown', 'checkPlayer'])
+export default class importcmds extends Command {
+  public override async run(ctx: CommandContext): Promise<void> {
+    try {
+      if (!(await safeDefer(ctx, true))) return
+
+      const { client } = ctx
+      const lang = getContextLanguage(ctx)
+      const t = ctx.t.get(lang)
+      const { file } = ctx.options as {
+        file: { url: string; size?: number }
+      }
+      const fileContent = await fetchImportFile(file)
+
+      if (!fileContent.trim()) {
+        await ctx.editOrReply({
+          embeds: [
+            new Embed()
+              .setDescription(t?.import?.emptyFile || '❌ The file is empty')
+              .setColor(0xff0000)
+          ]
+        })
+        return
+      }
+      if (!ctx.guildId) return
+      const player = client.aqua.players.get(ctx.guildId)
+      if (!player) return
+
+      const parsed = parsePlaylistFile(fileContent, 'MEOW MUSIC Queue')
+      const tracks =
+        parsed?.tracks
+          .filter((track) => buildTrackResolveQueries(track).length)
+          .filter(Boolean) || []
+
+      if (tracks.length === 0) {
+        await ctx.editOrReply({
+          embeds: [
+            new Embed()
+              .setDescription(
+                t?.import?.noValidTracks ||
+                  '❌ No valid tracks found in the file'
+              )
+              .setColor(0xff0000)
+          ]
+        })
+        return
+      }
+
+      const importingText =
+        t?.import?.importing?.replace('{count}', tracks.length.toString()) ||
+        `🎵 Importing ${tracks.length} tracks...`
+
+      const embed = new Embed().setDescription(importingText).setColor(0x00ff00)
+
+      await ctx.editOrReply({ embeds: [embed], flags: 64 })
+
+      const batchSize = Math.min(
+        10,
+        Math.max(3, Math.floor(tracks.length / 20))
+      )
+      let successCount = 0
+      let failCount = 0
+
+      for (let i = 0; i < tracks.length; i += batchSize) {
+        const batch = tracks.slice(i, i + batchSize)
+
+        const results = await Promise.allSettled(
+          batch.map(async (track: PlaylistFileTrack) => {
+            const stored = {
+              title: track.title,
+              author: track.author,
+              length: track.duration || 0
+            }
+            let fallback: unknown = null
+            for (const query of buildTrackResolveQueries(track)) {
+              const result = await client.aqua.resolve({
+                query,
+                requester: ctx.interaction.user,
+                ...(query.startsWith('isrc:') ? { source: 'spsearch' } : {})
+              })
+              const candidates = Array.isArray(result?.tracks)
+                ? result.tracks
+                : []
+              if (!candidates.length) continue
+
+              const isIdentityQuery =
+                /^https?:\/\//.test(query) || query.startsWith('isrc:')
+              const ranked = rankSearchTracks(candidates, query)
+              if (!fallback) fallback = ranked[0]
+
+              if (/^https?:\/\//.test(query)) {
+                await player.queue.add(ranked[0] as never)
+                return true
+              }
+
+              const spotifyHit = candidates.find((candidate) =>
+                isSpotifyTrack(candidate)
+              )
+              if (spotifyHit) {
+                const matched = await resolveSpotifyTrack({
+                  aqua: client.aqua,
+                  track: spotifyHit,
+                  requester: ctx.interaction.user
+                })
+                if (matched) {
+                  await player.queue.add(matched)
+                  return true
+                }
+                if (!isIdentityQuery) {
+                  const picked = pickSpotifyMatch(candidates, stored)
+                  const pickedLength = picked
+                    ? Number(
+                        (picked as { info?: { length?: number } }).info
+                          ?.length ??
+                          (picked as { length?: number }).length ??
+                          0
+                      )
+                    : 0
+                  const durationKnown =
+                    (track.duration || 0) > 0 && pickedLength > 0
+                  if (
+                    picked &&
+                    (!durationKnown || durationsMatch(stored, picked))
+                  ) {
+                    await player.queue.add(picked)
+                    return true
+                  }
+                }
+                continue
+              }
+
+              if (!isIdentityQuery && track.title) {
+                const picked = pickSpotifyMatch(candidates, stored)
+                if (picked) {
+                  const pickedLength = Number(
+                    (picked as { info?: { length?: number } }).info?.length ??
+                      (picked as { length?: number }).length ??
+                      0
+                  )
+                  const durationKnown =
+                    (track.duration || 0) > 0 && pickedLength > 0
+                  if (!durationKnown || durationsMatch(stored, picked)) {
+                    await player.queue.add(picked)
+                    return true
+                  }
+                }
+              }
+            }
+            if (fallback) {
+              await player.queue.add(fallback as never)
+              return true
+            }
+            return false
+          })
+        )
+
+        results.forEach((result) => {
+          if (result.status === 'fulfilled' && result.value) {
+            successCount++
+          } else {
+            failCount++
+          }
+        })
+
+        if (i + batchSize < tracks.length) {
+          const delay = Math.max(
+            50,
+            200 - (successCount / (successCount + failCount)) * 150
+          )
+          await new Promise((resolve) => setTimeout(resolve, delay))
+        }
+      }
+
+      if (!player.playing && !player.paused && player.queue.length > 0) {
+        clearAutoplaySuppression(ctx.guildId)
+        await player.play()
+      }
+
+      const completeTitle = t?.import?.complete || '🔥 Import Complete'
+      const successText =
+        t?.import?.successfullyImported?.replace(
+          '{count}',
+          successCount.toString()
+        ) || `✅ Successfully imported: **${successCount}** tracks`
+      const failText =
+        failCount > 0
+          ? t?.import?.failedToImport?.replace(
+              '{count}',
+              failCount.toString()
+            ) || `❌ Failed to import: **${failCount}** tracks`
+          : ''
+      const totalText =
+        t?.import?.totalQueueSize?.replace(
+          '{count}',
+          player.queue.length.toString()
+        ) || `🎵 Total queue size: **${player.queue.length}** tracks`
+
+      const description = [successText, failText, totalText]
+        .filter(Boolean)
+        .join('\n')
+
+      const resultEmbed = new Embed()
+        .setTitle(completeTitle)
+        .setDescription(description)
+        .setColor(0x100e09)
+        .setTimestamp()
+
+      await ctx.editOrReply({ embeds: [resultEmbed], flags: 64 })
+    } catch (error: unknown) {
+      if (isExpiredInteraction(error)) return
+      const message =
+        error instanceof ImportFileError
+          ? error.message
+          : 'The file could not be imported. Please try again.'
+      try {
+        await ctx.editOrReply({
+          embeds: [
+            new Embed().setDescription(`❌ ${message}`).setColor(0xff0000)
+          ],
+          flags: 64
+        })
+      } catch (responseError) {
+        if (isExpiredInteraction(responseError)) return
+        throw responseError
+      }
+    }
+  }
+}

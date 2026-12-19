@@ -1,0 +1,5202 @@
+import { hash, randomUUID } from 'node:crypto'
+import { channel } from 'node:diagnostics_channel'
+import { IncomingMessage } from 'node:http'
+import { PassThrough, Readable } from 'node:stream'
+import { setTimeout as delay } from 'node:timers/promises'
+import HLSHandler from '../../playback/hls/HLSHandler.ts'
+import type { SabrStreamConfig } from '../../typings/sources/sabr.types.ts'
+import type {
+  PlaylistData,
+  SourceResult,
+  TrackCacheManager,
+  TrackInfo,
+  WorkerNodeLink
+} from '../../typings/sources/source.types.ts'
+import type {
+  SourceTestCase,
+  SourceTestStreamSpec,
+  SourceTestVariant,
+  SourceTestVariantResult,
+  SourceVariantHandler
+} from '../../typings/sources/test.types.ts'
+import type {
+  CancelSignal,
+  ClientClassMap,
+  ProxyEntry,
+  ProxySnapshot,
+  RawProxyInput,
+  StreamResult,
+  TrackUrlAdditionalData,
+  TrackUrlData,
+  YouTubeSourceConfig
+} from '../../typings/sources/youtube.types.ts'
+import type { YouTubeLiveChatSocket } from '../../typings/sources/youtubeClient.types.ts'
+import type {
+  HttpProxyConfig,
+  HttpRequestResult,
+  TrackEncodeInput
+} from '../../typings/utils.types.ts'
+import {
+  encodeTrack,
+  getBestMatch,
+  http1makeRequest,
+  logger,
+  makeRequest
+} from '../../utils.ts'
+import CipherManager from './CipherManager.ts'
+import {
+  checkURLType,
+  YOUTUBE_CONSTANTS,
+  YOUTUBE_WEBM_ITAGS,
+  type YouTubeContext
+} from './common.ts'
+import YouTubeLiveChat from './LiveChat.ts'
+import OAuth from './OAuth.ts'
+import { parsePlaylistMeta, type YouTubePlaylistMeta } from './playlistMeta.ts'
+import { SabrStream } from './sabr/sabr.ts'
+
+const CHUNK_SIZE = 64 * 1024
+
+const MAX_RETRIES = 3
+
+const MAX_URL_REFRESH = 10
+
+const VISITOR_DATA_INTERVAL = 3_600_000
+
+const STREAM_BUFFER_SIZE = 1024 * 1024
+const RANGE_TIMEOUT_MS = 30000
+const CHUNK_STALL_TIMEOUT_MS = 1_500
+
+const CHUNK_PROGRESS_CHECK_MS = 500
+const CHUNK_MIN_PROGRESS_BYTES = 16 * 1024
+const CHUNK_SLOW_TICKS_MAX = 3
+
+const WEBM_CLUSTER_MAGIC = Buffer.from([0x1f, 0x43, 0xb6, 0x75])
+
+const WEBM_SEEK_PROBE_WINDOWS = [32767, 262143, 1048575]
+
+const URL_MAX_AGE_MS = 4.5 * 60 * 60 * 1000
+
+const RECOVER_BASE_DELAY_MS = 2000
+const MAX_RETRY_DELAY_MS = 8000
+
+class YouTubeProxyManager {
+  private proxies: ProxyEntry[]
+
+  constructor(rawProxies: RawProxyInput[]) {
+    this.proxies = (rawProxies || []).map(
+      (p): ProxyEntry => ({
+        url: typeof p === 'string' ? p : p.url,
+        type: (typeof p === 'string' ? 'forward' : p.type || 'forward') as
+          | 'forward'
+          | 'reverse',
+        failures: 0,
+        lastFailure: 0,
+        activeRequests: 0,
+        score: 100,
+        latency: 0
+      })
+    )
+  }
+
+  getBestProxy(): ProxySnapshot | undefined {
+    if (!this.proxies.length) return undefined
+    const now = Date.now()
+
+    const available = this.proxies.filter((p) => {
+      if (p.score <= 0) return now - p.lastFailure > 600_000
+      if (p.failures > 5) return now - p.lastFailure > 60_000
+      return true
+    })
+
+    const list = available.length ? available : this.proxies
+
+    list.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score
+      if (a.activeRequests !== b.activeRequests)
+        return a.activeRequests - b.activeRequests
+      return a.latency - b.latency
+    })
+
+    const topCount = Math.min(3, list.length)
+    const selected = list[Math.floor(Math.random() * topCount)]
+    if (!selected) return undefined
+
+    selected.activeRequests++
+    return { ...selected } as ProxySnapshot
+  }
+
+  report(
+    proxyUrl: string,
+    success: boolean,
+    status: number,
+    latency = 0
+  ): void {
+    const p = this.proxies.find((pr) => pr.url === proxyUrl)
+    if (!p) return
+
+    if (p.activeRequests > 0) p.activeRequests--
+
+    if (latency > 0) {
+      p.latency = p.latency === 0 ? latency : p.latency * 0.8 + latency * 0.2
+    }
+
+    if (success) {
+      p.score = Math.min(100, p.score + 5)
+      p.failures = 0
+    } else {
+      p.failures++
+      p.lastFailure = Date.now()
+
+      let penalty = 10
+      if (status === 403) penalty = 50
+      if (status === 429) penalty = 30
+      if (status === 503) penalty = 20
+
+      p.score = Math.max(0, p.score - penalty)
+    }
+  }
+}
+type YouTubePlayback = {
+  url: string
+  protocol: 'http' | 'hls'
+  format: string
+  itag?: number
+  contentLength?: number
+  client?: string
+  isLive?: boolean
+}
+
+type PlaybackReference = {
+  key: string
+  generation: string
+  expiresAt: number
+  itag?: number
+  audioTrackId?: string
+  format: string
+}
+
+type PlaybackData = TrackUrlAdditionalData & {
+  youtubePlayback?: PlaybackReference
+  signal?: AbortSignal
+  fixedUrl?: boolean
+}
+
+type PlaybackRow = {
+  value?: YouTubePlayback
+  generation?: string
+  expiresAt?: number
+  lease?: string
+  leaseUntil?: number
+  failedLease?: string
+  rejected?: string
+  rejectedUntil?: number
+}
+
+const playbackEvents = channel('nodelink.youtube.playback_url')
+const urlFingerprint = (url: string) => hash('sha256', url, 'hex')
+const PLAYBACK_TTL = 120_000
+const PLAYBACK_LEASE = 60_000
+function changePlaybackRow<T>(
+  cache: TrackCacheManager,
+  key: string,
+  change: (row: PlaybackRow) => T
+): T {
+  return cache.updateShared<PlaybackRow, T>('youtube', key, {}, change, (row) =>
+    Math.max(
+      row.expiresAt ?? 0,
+      row.leaseUntil ?? 0,
+      row.rejectedUntil ?? 0,
+      row.failedLease ? Date.now() + 5_000 : 0
+    )
+  )
+}
+
+function hasPlayback(
+  row: PlaybackRow
+): row is Required<Pick<PlaybackRow, 'value' | 'generation' | 'expiresAt'>> &
+  PlaybackRow {
+  return !!row.value && !!row.generation && (row.expiresAt ?? 0) > Date.now()
+}
+
+function playbackResult(
+  row: PlaybackRow,
+  key: string,
+  itag?: number,
+  audioTrackId?: string
+): TrackUrlData | undefined {
+  if (!hasPlayback(row)) return
+  const { value } = row
+  return {
+    url: value.url,
+    protocol: value.protocol,
+    format: value.format,
+    itag: value.itag,
+    isLive: value.isLive,
+    additionalData: {
+      contentLength: value.contentLength,
+      itag: value.itag,
+      client: value.client,
+      youtubePlayback: {
+        key,
+        generation: row.generation,
+        expiresAt: row.expiresAt,
+        itag,
+        audioTrackId,
+        format: value.format
+      }
+    }
+  }
+}
+
+class RejectedPlaybackUrl extends Error {}
+
+function rejectionFrom(error: unknown): RejectedPlaybackUrl | undefined {
+  if (error instanceof RejectedPlaybackUrl) return error
+  if (
+    error instanceof Error &&
+    /^(?:HTTP status (?:404|410)|Invalid MP4 HTTP Range response \((?:404|410)\)|Playlist fetch failed: (?:404|410))$/.test(
+      error.message
+    )
+  )
+    return new RejectedPlaybackUrl('YouTube media URL rejected')
+}
+
+function rejectPlaybackRow(
+  row: PlaybackRow,
+  generation: string,
+  hash: string
+): void {
+  if (row.generation && row.generation !== generation) return
+  if (
+    !row.value &&
+    row.rejected === hash &&
+    (row.rejectedUntil ?? 0) > Date.now()
+  )
+    return
+  if (row.value) playbackEvents.publish({ state: 'invalidated' })
+  delete row.value
+  row.rejected = hash
+  row.rejectedUntil = Date.now() + PLAYBACK_TTL
+}
+
+function awaitPlayback<T>(
+  work: Promise<T>,
+  signal?: AbortSignal,
+  dispose?: (value: T) => void
+): Promise<T> {
+  if (!signal) return work
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    if (signal.aborted) abort()
+    void work.then(
+      (value) => {
+        signal.removeEventListener('abort', abort)
+        if (signal.aborted) dispose?.(value)
+        else resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      }
+    )
+  })
+}
+
+export default class YouTubeSource implements SourceVariantHandler {
+  public static readonly _TESTS: readonly SourceTestCase[] = [
+    {
+      id: 'youtube.video.standard_film',
+      name: 'Full-length open movie standard playback',
+      input: {
+        type: 'resolve',
+        value: 'https://www.youtube.com/watch?v=eRsGyueVLvQ'
+      },
+      matrix: {
+        variants: [
+          { id: 'Web', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'Android', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'IOS' },
+          { id: 'TV' },
+          { id: 'AndroidVR_OAUTH' },
+          { id: 'AndroidVR' },
+          { id: 'VisionOs' }
+        ]
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'eRsGyueVLvQ' },
+          title: { op: 'matches', value: 'Sintel' },
+          author: { op: 'matches', value: 'Blender' },
+          length: { op: 'between', min: 850000, max: 950000 }
+        },
+        stream: {
+          required: true,
+          download: 'complete',
+          minBytes: 1000000,
+          validFormats: [
+            { container: 'webm', codec: 'opus' },
+            { container: 'mp4', codec: 'aac' }
+          ],
+          decodeToEnd: true
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist'],
+        metadata: {
+          length: { op: 'at-most', value: 0 }
+        }
+      }
+    },
+    {
+      id: 'youtube.video.standard_music',
+      name: 'Original music video standard playback',
+      input: {
+        type: 'resolve',
+        value: 'https://www.youtube.com/watch?v=K4DyBUG242c'
+      },
+      matrix: {
+        variants: [
+          { id: 'Web', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'Android', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'IOS' },
+          { id: 'TV' },
+          { id: 'AndroidVR' },
+          { id: 'VisionOs' }
+        ]
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'K4DyBUG242c' },
+          title: { op: 'matches', value: 'On & On' },
+          author: { op: 'matches', value: 'NoCopyrightSounds' },
+          length: { op: 'between', min: 200000, max: 230000 }
+        },
+        stream: {
+          required: true,
+          download: 'complete',
+          minBytes: 1000000,
+          validFormats: [
+            { container: 'webm', codec: 'opus' },
+            { container: 'mp4', codec: 'aac' }
+          ],
+          decodeToEnd: true
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist'],
+        metadata: {
+          length: { op: 'at-most', value: 0 }
+        }
+      }
+    },
+    {
+      id: 'youtube.video.short_url',
+      name: 'Shortened URL format resolution (youtu.be)',
+      input: {
+        type: 'resolve',
+        value: 'https://youtu.be/K4DyBUG242c'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'K4DyBUG242c' },
+          title: { op: 'matches', value: 'On & On' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.video.short_url_alt',
+      name: 'Alternative shortened URL format resolution (youtu.be)',
+      input: {
+        type: 'resolve',
+        value: 'https://youtu.be/7-rXQALDv-4'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: '7-rXQALDv-4' },
+          title: { op: 'matches', value: 'Sneaky Snitch' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.video.short_url_timestamp',
+      name: 'Shortened URL with timestamp parameter',
+      input: {
+        type: 'resolve',
+        value: 'https://youtu.be/eRsGyueVLvQ?t=15s'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'eRsGyueVLvQ' },
+          title: { op: 'matches', value: 'Sintel' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.video.complex_query',
+      name: 'Video URL with mixed query and tracking parameters',
+      input: {
+        type: 'resolve',
+        value:
+          'https://www.youtube.com/watch?v=41hv2tW5Lc4&t=30s&feature=shared&si=nodelink_test'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: '41hv2tW5Lc4' },
+          title: { op: 'matches', value: 'Tears of Steel' },
+          author: { op: 'matches', value: 'Blender' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.video.complex_query_alt',
+      name: 'Alternative video URL with timestamp and channel parameters',
+      input: {
+        type: 'resolve',
+        value:
+          'https://www.youtube.com/watch?v=eRsGyueVLvQ&t=1m30s&ab_channel=Blender'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'eRsGyueVLvQ' },
+          title: { op: 'matches', value: 'Sintel' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.video.duplicate_param',
+      name: 'Multiple video ID parameters (preserve first ID)',
+      input: {
+        type: 'resolve',
+        value: 'https://www.youtube.com/watch?v=K4DyBUG242c&v=41hv2tW5Lc4'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'K4DyBUG242c' },
+          title: { op: 'matches', value: 'On & On' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.video.duplicate_param_alt',
+      name: 'Alternative duplicate video ID parameters (preserve first ID)',
+      input: {
+        type: 'resolve',
+        value: 'https://www.youtube.com/watch?v=7-rXQALDv-4&v=eRsGyueVLvQ'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: '7-rXQALDv-4' },
+          title: { op: 'matches', value: 'Sneaky Snitch' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.video.shorts',
+      name: 'YouTube Shorts playback',
+      input: {
+        type: 'resolve',
+        value: 'https://www.youtube.com/shorts/SysWMs3zfHg'
+      },
+      matrix: {
+        variants: [
+          { id: 'Web', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'Android', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'IOS' }
+        ]
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'SysWMs3zfHg' },
+          length: { op: 'at-least', value: 5000 }
+        },
+        stream: {
+          required: true,
+          download: 'complete',
+          minBytes: 100000,
+          validFormats: [
+            { container: 'webm', codec: 'opus' },
+            { container: 'mp4', codec: 'aac' }
+          ],
+          decodeToEnd: true
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist'],
+        metadata: {
+          length: { op: 'at-most', value: 0 }
+        }
+      }
+    },
+    {
+      id: 'youtube.video.live_route',
+      name: 'Live route URL normalization (/live/)',
+      input: {
+        type: 'resolve',
+        value: 'https://www.youtube.com/live/qVv6vCqciTM'
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'qVv6vCqciTM' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.music.track_ncs',
+      name: 'YouTube Music track resolution and playback',
+      input: {
+        type: 'resolve',
+        value: 'https://music.youtube.com/watch?v=K4DyBUG242c'
+      },
+      matrix: {
+        variants: [
+          { id: 'Android', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'IOS' }
+        ]
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'K4DyBUG242c' },
+          title: { op: 'matches', value: 'On & On' }
+        },
+        stream: {
+          required: true,
+          download: 'complete',
+          minBytes: 1000000,
+          validFormats: [
+            { container: 'webm', codec: 'opus' },
+            { container: 'mp4', codec: 'aac' }
+          ],
+          decodeToEnd: true
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.music.track_bgm',
+      name: 'YouTube Music background score track resolution',
+      input: {
+        type: 'resolve',
+        value: 'https://music.youtube.com/watch?v=7-rXQALDv-4'
+      },
+      matrix: {
+        variants: [
+          { id: 'Android', skip: { reason: 'SABR streaming skipped for now' } },
+          { id: 'IOS' }
+        ]
+      },
+      expect: {
+        result: {
+          type: 'track'
+        },
+        metadata: {
+          identifier: { op: 'equals', value: '7-rXQALDv-4' },
+          title: { op: 'matches', value: 'Sneaky Snitch' }
+        },
+        stream: {
+          required: true,
+          download: 'complete',
+          minBytes: 500000,
+          validFormats: [
+            { container: 'webm', codec: 'opus' },
+            { container: 'mp4', codec: 'aac' }
+          ],
+          decodeToEnd: true
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'playlist']
+      }
+    },
+    {
+      id: 'youtube.playlist.standard',
+      name: 'YouTube Playlist collection',
+      input: {
+        type: 'resolve',
+        value:
+          'https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 2,
+          maxItems: 500,
+          selectTrackForStream: 'first'
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'track']
+      }
+    },
+    {
+      id: 'youtube.playlist.selected_track_with_index',
+      name: 'YouTube Playlist with selected video ID and index parameter',
+      input: {
+        type: 'resolve',
+        value:
+          'https://www.youtube.com/watch?v=eHKoKmM-IgQ&list=PLKNR-cZEnyGX_yldhMWMAps-4rOSdzTvO&index=2'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 2,
+          maxItems: 50,
+          expectedSelectedTrack: 1
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'eHKoKmM-IgQ' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'track']
+      }
+    },
+    {
+      id: 'youtube.playlist.music_selected_track',
+      name: 'YouTube Music playlist with selected video ID',
+      input: {
+        type: 'resolve',
+        value:
+          'https://music.youtube.com/watch?v=MMvlxSupSVE&list=PLWmSicW7P1ks'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 20,
+          maxItems: 150,
+          expectedSelectedTrack: { op: 'at-least', value: 0 }
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'MMvlxSupSVE' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'track']
+      }
+    },
+    {
+      id: 'youtube.playlist.short_url_with_index',
+      name: 'Short youtu.be link with playlist and index parameter',
+      input: {
+        type: 'resolve',
+        value:
+          'https://youtu.be/eHKoKmM-IgQ?list=PLKNR-cZEnyGX_yldhMWMAps-4rOSdzTvO&index=2'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 2,
+          maxItems: 50,
+          expectedSelectedTrack: 1
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'eHKoKmM-IgQ' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'track']
+      }
+    },
+    {
+      id: 'youtube.playlist.conflict_video_priority',
+      name: 'Video ID takes precedence over conflicting index parameter',
+      input: {
+        type: 'resolve',
+        value:
+          'https://www.youtube.com/watch?v=eHKoKmM-IgQ&list=PLKNR-cZEnyGX_yldhMWMAps-4rOSdzTvO&index=15'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 2,
+          maxItems: 50,
+          expectedSelectedTrack: 1
+        },
+        metadata: {
+          identifier: { op: 'equals', value: 'eHKoKmM-IgQ' }
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'track']
+      }
+    },
+    {
+      id: 'youtube.playlist.invalid_index_fallback',
+      name: 'Out-of-bounds index falls back safely to initial track',
+      input: {
+        type: 'resolve',
+        value:
+          'https://www.youtube.com/playlist?list=PLKNR-cZEnyGX_yldhMWMAps-4rOSdzTvO&index=9999'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 2,
+          maxItems: 50,
+          expectedSelectedTrack: 0
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'track']
+      }
+    },
+    {
+      id: 'youtube.search.video_standard',
+      name: 'YouTube standard search query (ytsearch)',
+      input: {
+        type: 'search',
+        value: 'blender foundation sintel open movie',
+        searchType: 'ytsearch'
+      },
+      expect: {
+        result: {
+          type: 'search'
+        },
+        collection: {
+          minItems: 1,
+          maxItems: 50,
+          selectTrackForStream: 'first'
+        }
+      },
+      forbid: {
+        resultTypes: ['empty']
+      }
+    },
+    {
+      id: 'youtube.search.music',
+      name: 'YouTube Music search query (ytmsearch)',
+      input: {
+        type: 'search',
+        value: 'kevin macleod sneaky snitch',
+        searchType: 'ytmsearch'
+      },
+      expect: {
+        result: {
+          type: 'search'
+        },
+        collection: {
+          minItems: 1,
+          maxItems: 50,
+          selectTrackForStream: 'first'
+        }
+      },
+      forbid: {
+        resultTypes: ['empty']
+      }
+    },
+    {
+      id: 'youtube.search.video_ncs',
+      name: 'Alternative YouTube standard search query (ytsearch)',
+      input: {
+        type: 'search',
+        value: 'nocopyrightsounds cartoon on & on',
+        searchType: 'ytsearch'
+      },
+      expect: {
+        result: {
+          type: 'search'
+        },
+        collection: {
+          minItems: 1,
+          maxItems: 50,
+          selectTrackForStream: 'first'
+        }
+      },
+      forbid: {
+        resultTypes: ['empty']
+      }
+    },
+    {
+      id: 'youtube.recommendations_ncs',
+      name: 'YouTube track recommendations query for NCS track (ytrec)',
+      input: {
+        type: 'search',
+        value: 'K4DyBUG242c',
+        searchType: 'ytrec'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 1,
+          maxItems: 50,
+          selectTrackForStream: 'first'
+        }
+      },
+      forbid: {
+        resultTypes: ['empty']
+      }
+    },
+    {
+      id: 'youtube.recommendations_bgm',
+      name: 'YouTube track recommendations query for BGM track (ytrec)',
+      input: {
+        type: 'search',
+        value: '7-rXQALDv-4',
+        searchType: 'ytrec'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 1,
+          maxItems: 50,
+          selectTrackForStream: 'first'
+        }
+      },
+      forbid: {
+        resultTypes: ['empty']
+      }
+    },
+    {
+      id: 'youtube.url.search_music',
+      name: 'YouTube Music browser search URL resolution (/search?q=...)',
+      input: {
+        type: 'resolve',
+        value:
+          'https://music.youtube.com/search?q=Flua+em+mim+Esther+e+Alexsander+L%C3%BAcio'
+      },
+      expect: {
+        result: {
+          type: 'search'
+        },
+        collection: {
+          minItems: 1
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'error']
+      }
+    },
+    {
+      id: 'youtube.url.search_standard',
+      name: 'YouTube standard browser search URL resolution (/results?search_query=...)',
+      input: {
+        type: 'resolve',
+        value:
+          'https://www.youtube.com/results?search_query=nocopyrightsounds+cartoon'
+      },
+      expect: {
+        result: {
+          type: 'search'
+        },
+        collection: {
+          minItems: 1
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'error']
+      }
+    },
+    {
+      id: 'youtube.url.browse_album',
+      name: 'YouTube Music browse album URL resolution (/browse/MPREb_...)',
+      input: {
+        type: 'resolve',
+        value: 'https://music.youtube.com/browse/MPREb_9NVCyyrFYjX'
+      },
+      expect: {
+        result: {
+          type: 'playlist'
+        },
+        collection: {
+          minItems: 1
+        }
+      },
+      forbid: {
+        resultTypes: ['empty', 'error']
+      }
+    }
+  ]
+  private nodelink: WorkerNodeLink
+
+  private config: YouTubeSourceConfig
+
+  private proxyManager: YouTubeProxyManager
+
+  // biome-ignore lint/suspicious/noExplicitAny: JS client class instances have heterogeneous method shapes
+  private clients: Record<string, any>
+
+  private oauth: OAuth | null
+
+  private vrOAuth: OAuth | null
+
+  private visitorDataInterval: ReturnType<typeof setInterval> | null
+  private readonly visitorDataController = new AbortController()
+
+  private failingClientsInterval: ReturnType<typeof setInterval> | null
+
+  private cipherManager: CipherManager
+
+  private liveChat: YouTubeLiveChat
+
+  public readonly streamCapabilities: import('../../typings/sources/source.types.ts').SourceStreamCapabilities
+
+  private activeStreams: Map<string | symbol, CancelSignal>
+  private activeSabrStreams: Map<
+    string | symbol,
+    {
+      guildId?: string
+      sabr: { destroy: (err?: Error) => void }
+      stream: PassThrough
+    }
+  > = new Map()
+
+  private mirrorFallbackInFlight: Set<string>
+
+  private failingClientsByTrack: Map<string, Set<string>>
+
+  private ytContext: YouTubeContext
+
+  private bandwidthEstimate = 128_000
+
+
+  additionalsSourceName: string[]
+  searchTerms: string[]
+  recommendationTerm: string[]
+  patterns: RegExp[]
+  priority: number
+
+  constructor(nodelink: WorkerNodeLink) {
+    this.nodelink = nodelink
+    this.config = nodelink.options.sources
+      .youtube as unknown as YouTubeSourceConfig
+    this.proxyManager = new YouTubeProxyManager(this.config.proxies || [])
+    this.additionalsSourceName = ['ytmusic']
+    this.searchTerms = ['ytsearch', 'ytmsearch']
+    this.recommendationTerm = ['ytrec']
+    this.patterns = [
+      /^https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?(?:[^#]*&)?v=[\w-]+(?:&list=[\w-]+)?|playlist\?(?:[^#]*&)?list=[\w-]+|live\/[\w-]+|results\?(?:[^#]*&)?(?:search_query|q)=[^&#]+|browse\/[\w-]+)|youtu\.be\/[\w-]+)/,
+      /^https?:\/\/(?:www\.|m\.)?youtube\.com\/shorts\/[\w-]+/,
+      /^https?:\/\/music\.youtube\.com\/(?:watch\?(?:[^#]*&)?v=[\w-]+(?:&list=[\w-]+)?|playlist\?(?:[^#]*&)?list=[\w-]+|search\?(?:[^#]*&)?(?:q|search_query)=[^&#]+|browse\/[\w-]+)/
+    ]
+
+    this.priority = 100
+    this.streamCapabilities = {
+      heavyByDefault: true,
+      protocols: ['sabr', 'hls', 'http', 'https'],
+      formats: ['mp4', 'webm', 'mpegts'],
+      codecs: ['aac', 'opus']
+    }
+    this.clients = {}
+    this.oauth = null
+    this.vrOAuth = null
+    this.visitorDataInterval = null
+    this.failingClientsInterval = null
+    this.cipherManager = new CipherManager(nodelink)
+    this.liveChat = new YouTubeLiveChat(nodelink, {
+      getProxy: this.getProxy.bind(this),
+      getContext: () => this.ytContext
+    })
+    this.activeStreams = new Map()
+    this.mirrorFallbackInFlight = new Set()
+    this.failingClientsByTrack = new Map()
+    this.ytContext = {
+      client: {
+        screenDensityFloat: 1,
+        screenHeightPoints: 1080,
+        screenPixelDensity: 1,
+        screenWidthPoints: 1920,
+        hl: 'en',
+        gl: 'US',
+        visitorData: null
+      }
+    }
+  }
+
+  getProxy(_rotate = true): ProxySnapshot | undefined {
+    return this.proxyManager.getBestProxy()
+  }
+
+  reportProxyStatus(
+    proxy: ProxySnapshot | undefined,
+    success: boolean,
+    status: number,
+    latency = 0
+  ): void {
+    if (proxy?.url) {
+      this.proxyManager.report(proxy.url, success, status, latency)
+    }
+  }
+
+  async setup(): Promise<boolean> {
+    logger('info', 'YouTube', 'Setting up YouTube source...')
+
+    this.oauth = new OAuth(this.nodelink)
+    this.vrOAuth = new OAuth(this.nodelink, 'AndroidVR_OAUTH')
+
+    const [
+      { default: Android },
+      { default: AndroidVR },
+      { default: AndroidVR_OAUTH },
+      { default: IOS },
+      { default: IOSProducer },
+      { default: Music },
+      { default: WebRemix },
+      { default: TV },
+      { default: TV_DOWN },
+      { default: TVCast },
+      { default: Web },
+      { default: WebEmbedded },
+      { default: VisionOs }
+    ] = await Promise.all([
+      import('./clients/Android.ts'),
+      import('./clients/AndroidVR.ts'),
+      import('./clients/AndroidVR_OAUTH.ts'),
+      import('./clients/IOS.ts'),
+      import('./clients/IOSProducer.ts'),
+      import('./clients/Music.ts'),
+      import('./clients/Web_Remix.ts'),
+      import('./clients/TV.ts'),
+      import('./clients/TV_downgraded.ts'),
+      import('./clients/TVCast.ts'),
+      import('./clients/Web.ts'),
+      import('./clients/WebEmbedded.ts'),
+      import('./clients/visionOs.ts')
+    ])
+
+    const clientClasses: ClientClassMap = {
+      Android,
+      AndroidVR,
+      IOS,
+      IOSProducer,
+      Music,
+      WebRemix,
+      TV,
+      TV_DOWN,
+      TVCast,
+      Web,
+      WebEmbedded,
+      VisionOs
+    }
+
+    for (const clientName of Object.keys(clientClasses)) {
+      const ClientCtor = clientClasses[clientName]
+      if (!ClientCtor) continue
+      this.clients[clientName] = new ClientCtor(this.nodelink, this.oauth)
+    }
+    this.clients.AndroidVR_OAUTH = new AndroidVR_OAUTH(
+      this.nodelink,
+      this.vrOAuth
+    )
+
+    logger(
+      'debug',
+      'YouTube',
+      `Initialized clients: ${Object.keys(this.clients).join(', ')}`
+    )
+
+    await this._fetchVisitorData()
+    await this._loadPlayerScriptWithRetry()
+
+    if (this.visitorDataInterval) clearInterval(this.visitorDataInterval)
+    this.visitorDataInterval = setInterval(
+      () => this._fetchVisitorData(),
+      VISITOR_DATA_INTERVAL
+    )
+    this.visitorDataInterval.unref?.()
+
+    if (this.failingClientsInterval) clearInterval(this.failingClientsInterval)
+    this.failingClientsInterval = setInterval(
+      () => this.failingClientsByTrack.clear(),
+      1000 * 60 * 60 * 12
+    )
+    this.failingClientsInterval.unref?.()
+
+    logger('info', 'YouTube', 'YouTube source setup complete.')
+    return true
+  }
+
+  private async _loadPlayerScriptWithRetry(): Promise<void> {
+    const maxAttempts = 3
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await this.cipherManager.getCachedPlayerScript()
+        return
+      } catch (e) {
+        logger(
+          'warn',
+          'YouTube',
+          `Player script load failed (attempt ${attempt}/${maxAttempts}): ${(e as Error).message}`
+        )
+        if (attempt === maxAttempts) {
+          logger(
+            'warn',
+            'YouTube',
+            'Continuing without a cached player script; it will be fetched lazily.'
+          )
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000 * attempt))
+      }
+    }
+  }
+
+  cleanup(): void {
+    logger('info', 'YouTube', 'Cleaning up YouTube source...')
+    this.visitorDataController.abort()
+
+    for (const [, cancelSignal] of this.activeStreams.entries()) {
+      cancelSignal.aborted = true
+    }
+    this.activeStreams.clear()
+    for (const [, entry] of this.activeSabrStreams.entries()) {
+      try {
+        entry.stream.destroy()
+      } catch {}
+      try {
+        entry.sabr.destroy()
+      } catch {}
+    }
+    this.activeSabrStreams.clear()
+
+    if (this.visitorDataInterval) {
+      clearInterval(this.visitorDataInterval)
+      this.visitorDataInterval = null
+    }
+
+    if (this.failingClientsInterval) {
+      clearInterval(this.failingClientsInterval)
+      this.failingClientsInterval = null
+    }
+
+    this.oauth?.cleanup()
+    this.vrOAuth?.cleanup()
+    this.cipherManager.cleanup()
+    this.failingClientsByTrack.clear()
+  }
+
+  dispose(): void {
+    this.cleanup()
+  }
+
+  public abortGuildStreams(guildId: string): void {
+    for (const [key, entry] of this.activeSabrStreams.entries()) {
+      if (entry.guildId !== guildId) continue
+      try {
+        entry.stream.destroy()
+      } catch {}
+      try {
+        entry.sabr.destroy()
+      } catch {}
+      this.activeSabrStreams.delete(key)
+      const cancel = this.activeStreams.get(key)
+      if (cancel) {
+        cancel.aborted = true
+        this.activeStreams.delete(key)
+      }
+    }
+  }
+  private async _fetchVisitorData(): Promise<void> {
+    const { signal } = this.visitorDataController
+    if (signal.aborted) return
+    const proxy = this.getProxy()
+
+    try {
+      const { body, error, statusCode } = await http1makeRequest(
+        'https://music.youtube.com/sw.js_data',
+        {
+          method: 'GET',
+          responseType: 'buffer',
+          disableBodyCompression: true,
+          proxy,
+          signal
+        }
+      )
+      if (signal.aborted) return
+      if (!error && statusCode === 200) {
+        const text = (body as Buffer).toString('utf-8')
+        const json = text.slice(text.indexOf('\n') + 1)
+        const data = JSON.parse(json) as Array<[string, unknown, unknown[]]>
+
+        const visitorData = data.find(
+          ([name]) => name === 'yt.sw.adr'
+        )?.[2]?.[6]
+
+        if (typeof visitorData === 'string' && visitorData) {
+          this.ytContext.client.visitorData = visitorData
+          logger('debug', 'YouTube', 'visitorData refreshed from sw.js_data.')
+          return
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) return
+      logger(
+        'debug',
+        'YouTube',
+        `sw.js_data endpoint failed: ${(error as Error).message}`
+      )
+    }
+
+    try {
+      const { body, error, statusCode } = await makeRequest(
+        'https://www.youtube.com/youtubei/v1/guide',
+        {
+          method: 'POST',
+          body: { context: this.clients.Web?.getClient(this.ytContext) },
+          disableBodyCompression: true,
+          proxy,
+          signal
+        }
+      )
+      if (signal.aborted) return
+      const visitorData = (
+        body as { responseContext?: { visitorData?: string } }
+      )?.responseContext?.visitorData
+      if (
+        !error &&
+        statusCode === 200 &&
+        typeof visitorData === 'string' &&
+        visitorData
+      ) {
+        this.ytContext.client.visitorData = visitorData
+        logger('debug', 'YouTube', 'visitorData refreshed via guide.')
+      } else {
+        logger('warn', 'YouTube', 'Failed to refresh visitorData via guide.')
+      }
+    } catch (error) {
+      if (signal.aborted) return
+      logger(
+        'warn',
+        'YouTube',
+        `Error refreshing visitor data: ${(error as Error).message}`
+      )
+    }
+  }
+
+  async search(
+    query: string,
+    type: string,
+    searchType = 'track'
+  ): Promise<SourceResult> {
+    if (type === 'ytrec') {
+      return this.getRecommendations(query)
+    }
+
+    let clientList: string[] = this.config.clients.search
+
+    if (type === 'ytmsearch') {
+      clientList = ['WebRemix', 'Music']
+    }
+
+    const clientErrors: Array<{ client: string; message: string }> = []
+
+    for (const clientName of clientList) {
+      const client = this.clients[clientName]
+      if (!client) continue
+
+      try {
+        logger(
+          'debug',
+          'YouTube',
+          `Attempting ${searchType} search with client: ${clientName}`
+        )
+        const searchProxy =
+          clientName === 'Android' ? this.getProxy(true) : undefined
+        const result = await client.search(
+          query,
+          searchType,
+          this.ytContext,
+          searchProxy,
+          this.reportProxyStatus.bind(this)
+        )
+
+        if (result && result.loadType === 'search') {
+          logger(
+            'debug',
+            'YouTube',
+            `Search successful with client: ${clientName}`
+          )
+          return result
+        }
+
+        const errorMessage =
+          (result?.data as { message?: string })?.message ||
+          'Client returned empty or failed.'
+        clientErrors.push({ client: clientName, message: errorMessage })
+        logger(
+          'debug',
+          'YouTube',
+          `Client ${clientName} returned empty or failed search.`
+        )
+      } catch (e) {
+        clientErrors.push({
+          client: clientName,
+          message: (e as Error).message
+        })
+        logger(
+          'warn',
+          'YouTube',
+          `Client ${clientName} threw an exception during search: ${(e as Error).message}`
+        )
+      }
+    }
+
+    logger(
+      'error',
+      'YouTube',
+      'No search results found from any configured client.'
+    )
+    return {
+      loadType: 'error',
+      exception: {
+        message: 'No search results found from any configured client.',
+        severity: 'fault',
+        cause: 'All clients failed.',
+        errors: clientErrors
+      }
+    }
+  }
+  async getRecommendations(query: string): Promise<SourceResult> {
+    let videoId = query
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(query)) {
+      const searchRes = await this.search(query, 'ytmsearch')
+      if (searchRes.loadType !== 'search' || searchRes.data.length === 0) {
+        return { loadType: 'empty', data: {} }
+      }
+      videoId = (
+        (searchRes.data as Array<{ info: TrackInfo }>)[0] as {
+          info: TrackInfo
+        }
+      ).info.identifier
+    }
+
+    try {
+      const automixId = `RD${videoId}`
+      let automixRes: SourceResult | null = null
+
+      if (this.clients.WebRemix || this.clients.Music) {
+        try {
+          const musicClient = this.clients.WebRemix ?? this.clients.Music
+          if (!musicClient) throw new Error('no music client')
+          const clientName = this.clients.WebRemix ? 'WebRemix' : 'Music'
+          logger(
+            'debug',
+            'YouTube',
+            `Attempting recommendations with ${clientName} client`
+          )
+
+          automixRes = await musicClient.resolve(
+            `https://music.youtube.com/playlist?list=${automixId}`,
+            'ytmusic',
+            this.ytContext,
+            this.cipherManager
+          )
+        } catch (e) {
+          logger(
+            'debug',
+            'YouTube',
+            `Music client failed for recommendations: ${(e as Error).message}`
+          )
+        }
+      }
+
+      if (
+        automixRes?.loadType !== 'playlist' &&
+        (this.clients.TV || this.clients.TVCast || this.clients.WebRemix)
+      ) {
+        try {
+          const tvClient = this.clients.TV ?? this.clients.TVCast
+          if (!tvClient) throw new Error('no tv client')
+          const clientName = this.clients.TV ? 'TV' : 'TVCast'
+          logger(
+            'debug',
+            'YouTube',
+            `Attempting recommendations with ${clientName} client`
+          )
+          automixRes = await tvClient.resolve(
+            `https://www.youtube.com/playlist?list=${automixId}`,
+            'youtube',
+            this.ytContext,
+            this.cipherManager
+          )
+        } catch (e) {
+          logger(
+            'debug',
+            'YouTube',
+            `TV client failed for recommendations: ${(e as Error).message}`
+          )
+        }
+      }
+
+      if (
+        automixRes &&
+        automixRes.loadType === 'playlist' &&
+        automixRes.data.tracks.length > 0
+      ) {
+        const tracks = automixRes.data.tracks.filter(
+          (t) => t.info.identifier !== videoId
+        )
+        return {
+          loadType: 'playlist',
+          data: {
+            info: { name: 'YouTube Recommendations', selectedTrack: 0 },
+            pluginInfo: { type: 'recommendations' },
+            tracks
+          }
+        }
+      }
+
+      return { loadType: 'empty', data: {} }
+    } catch (e) {
+      logger(
+        'error',
+        'YouTube',
+        `Recommendations failed: ${(e as Error).message}`
+      )
+      return {
+        loadType: 'error',
+        exception: { message: (e as Error).message, severity: 'fault' }
+      }
+    }
+  }
+  async resolve(url: string, type?: string): Promise<SourceResult> {
+    try {
+      const parsedUrl = new URL(url)
+      if (
+        parsedUrl.hostname === 'music.youtube.com' &&
+        parsedUrl.pathname === '/search'
+      ) {
+        const query =
+          parsedUrl.searchParams.get('q') ||
+          parsedUrl.searchParams.get('search_query')
+        if (query) {
+          logger(
+            'debug',
+            'YouTube',
+            `Resolved YouTube Music search URL to query: "${query}"`
+          )
+          return await this.search(query, 'ytmsearch')
+        }
+      }
+
+      if (
+        (parsedUrl.hostname === 'www.youtube.com' ||
+          parsedUrl.hostname === 'youtube.com' ||
+          parsedUrl.hostname === 'm.youtube.com') &&
+        (parsedUrl.pathname === '/results' || parsedUrl.pathname === '/search')
+      ) {
+        const query =
+          parsedUrl.searchParams.get('search_query') ||
+          parsedUrl.searchParams.get('q')
+        if (query) {
+          logger(
+            'debug',
+            'YouTube',
+            `Resolved YouTube search URL to query: "${query}"`
+          )
+          return await this.search(query, 'ytsearch')
+        }
+      }
+
+      if (
+        (parsedUrl.hostname === 'music.youtube.com' ||
+          parsedUrl.hostname === 'www.youtube.com' ||
+          parsedUrl.hostname === 'youtube.com' ||
+          parsedUrl.hostname === 'm.youtube.com') &&
+        parsedUrl.pathname.startsWith('/browse/')
+      ) {
+        const browseId = parsedUrl.pathname
+          .slice('/browse/'.length)
+          .split('/')[0]
+        if (browseId) {
+          logger(
+            'debug',
+            'YouTube',
+            `Resolving YouTube browse URL with browseId: "${browseId}"`
+          )
+
+          if (browseId.startsWith('VL')) {
+            const playlistId = browseId.slice(2)
+            const targetUrl =
+              parsedUrl.hostname === 'music.youtube.com'
+                ? `https://music.youtube.com/playlist?list=${playlistId}`
+                : `https://www.youtube.com/playlist?list=${playlistId}`
+            return await this.resolve(targetUrl, type)
+          }
+
+          const isMusic = parsedUrl.hostname === 'music.youtube.com'
+          const clientContext = isMusic
+            ? (this.clients.WebRemix?.getClient(this.ytContext) ??
+              this.clients.Web?.getClient(this.ytContext))
+            : this.clients.Web?.getClient(this.ytContext)
+
+          const endpoint = isMusic
+            ? 'https://music.youtube.com/youtubei/v1/browse'
+            : 'https://www.youtube.com/youtubei/v1/browse'
+
+          const proxy = this.getProxy()
+          const startedAt = Date.now()
+          const { body, statusCode } = await makeRequest(endpoint, {
+            method: 'POST',
+            body: {
+              context: clientContext,
+              browseId
+            },
+            headers: {
+              'User-Agent': clientContext?.client?.userAgent || '',
+              'X-Goog-Api-Format-Version': '2'
+            },
+            disableBodyCompression: true,
+            proxy: proxy as unknown as HttpProxyConfig
+          })
+
+          this.reportProxyStatus(
+            proxy,
+            statusCode === 200,
+            statusCode ?? 0,
+            Date.now() - startedAt
+          )
+
+          if (statusCode === 200 && body && typeof body === 'object') {
+            const typedBody = body as Record<string, unknown>
+            const microformat = typedBody.microformat as
+              | { microformatDataRenderer?: { urlCanonical?: string } }
+              | undefined
+            const canonicalUrl =
+              microformat?.microformatDataRenderer?.urlCanonical
+
+            if (canonicalUrl && canonicalUrl !== url) {
+              return await this.resolve(canonicalUrl, type)
+            }
+
+            const bodyStr = JSON.stringify(body)
+            const playlistMatch = bodyStr.match(
+              /"watchPlaylistEndpoint":\s*\{\s*"playlistId":\s*"([^"]+)"/
+            )
+            if (playlistMatch?.[1]) {
+              const targetUrl = isMusic
+                ? `https://music.youtube.com/playlist?list=${playlistMatch[1]}`
+                : `https://www.youtube.com/playlist?list=${playlistMatch[1]}`
+              return await this.resolve(targetUrl, type)
+            }
+          }
+
+          return { loadType: 'empty', data: {} }
+        }
+      }
+    } catch {
+    }
+
+    const result = await this._resolveWorker(url, type)
+
+    if (result.loadType === 'playlist') {
+      await this._applyPlaylistMeta(url, result.data as PlaylistData)
+    }
+
+    if (
+      this.config.mirrorOfficialAlbums &&
+      url.includes('list=OLAK') &&
+      result.loadType === 'playlist'
+    ) {
+      const tracks = (
+        result.data as { tracks?: Array<{ info: TrackInfo; encoded: string }> }
+      )?.tracks
+      if (tracks) {
+        for (const track of tracks) {
+          if (track.info && !track.info.uri.includes('olak=true')) {
+            const separator = track.info.uri.includes('?') ? '&' : '?'
+            track.info.uri += `${separator}olak=true`
+            track.encoded = encodeTrack({
+              ...track.info,
+              details: []
+            } as TrackEncodeInput)
+          }
+        }
+      }
+    }
+
+    return result
+  }
+
+  private async _applyPlaylistMeta(
+    url: string,
+    playlist: PlaylistData
+  ): Promise<void> {
+    if (!playlist?.info) return
+
+    const playlistId = url.match(/[?&]list=([\w-]+)/)?.[1]
+    if (!playlistId) return
+
+    const current = playlist.pluginInfo ?? {}
+    const hasValidTotal =
+      typeof current.totalTracks === 'number' &&
+      Number.isFinite(current.totalTracks) &&
+      current.totalTracks >= 0
+
+    const needsMeta =
+      !current.author ||
+      !current.artworkUrl ||
+      !current.authorUrl ||
+      !hasValidTotal
+
+    const meta = needsMeta
+      ? await this._fetchPlaylistMeta(playlistId)
+      : { author: '', thumbnail: '' }
+
+    const isAlbum = playlistId.startsWith('OLAK')
+    const rawTotalTracks = hasValidTotal
+      ? (current.totalTracks as number)
+      : typeof meta.totalTracks === 'number' &&
+          Number.isFinite(meta.totalTracks) &&
+          meta.totalTracks >= 0
+        ? meta.totalTracks
+        : null
+
+    const isPartial =
+      typeof current.isPartial === 'boolean'
+        ? current.isPartial
+        : rawTotalTracks !== null
+          ? rawTotalTracks > playlist.tracks.length
+          : undefined
+
+    playlist.pluginInfo = {
+      ...current,
+      type: current.type ?? (isAlbum ? 'album' : 'playlist'),
+      identifier: current.identifier ?? playlistId,
+      url: current.url ?? `https://www.youtube.com/playlist?list=${playlistId}`,
+      artworkUrl: current.artworkUrl || meta.thumbnail,
+      author: current.author || meta.author,
+      authorUrl: current.authorUrl || meta.authorUrl || null,
+      isAlbum: current.isAlbum ?? isAlbum,
+      totalTracks: rawTotalTracks,
+      ...(typeof isPartial === 'boolean' ? { isPartial } : {})
+    }
+  }
+
+  private async _fetchPlaylistMeta(
+    playlistId: string
+  ): Promise<YouTubePlaylistMeta> {
+    const empty: YouTubePlaylistMeta = { author: '', thumbnail: '' }
+    const proxy = this.getProxy()
+    const startedAt = Date.now()
+
+    try {
+      const { body, statusCode } = await makeRequest(
+        `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}&hl=en`,
+        {
+          method: 'GET',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept-Language': 'en-US,en;q=0.9',
+            Cookie: 'SOCS=CAI'
+          },
+          timeout: 5000,
+          proxy: proxy as unknown as HttpProxyConfig
+        }
+      )
+
+      this.reportProxyStatus(
+        proxy,
+        statusCode === 200,
+        statusCode ?? 0,
+        Date.now() - startedAt
+      )
+
+      if (statusCode !== 200 || typeof body !== 'string') return empty
+      return parsePlaylistMeta(body)
+    } catch (err: unknown) {
+      logger(
+        'debug',
+        'YouTube',
+        `Failed to fetch playlist metadata for ${playlistId}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      return empty
+    }
+  }
+
+  private async _resolveWorker(
+    url: string,
+    type?: string
+  ): Promise<SourceResult> {
+    const liveMatch = url.match(
+      /^https?:\/\/(?:www\.)?youtube\.com\/live\/([\w-]+)/
+    )
+    if (liveMatch) {
+      const videoId = liveMatch[1]
+      url = `https://www.youtube.com/watch?v=${videoId}`
+      logger('debug', 'YouTube', `Normalized live URL to: ${url}`)
+    }
+
+    const isMusicUrl = url.includes('music.youtube.com')
+    const sourceType = isMusicUrl ? 'ytmusic' : 'youtube'
+
+    const processUrl = url
+
+    const clientList =
+      this.config.clients.resolve || this.config.clients.playback
+    logger(
+      'debug',
+      'YouTube',
+      `Using resolve clients: ${clientList.join(', ')}`
+    )
+
+    const clientErrors: Array<{ client: string; message: string }> = []
+    const urlType = checkURLType(processUrl, sourceType)
+
+    if (isMusicUrl) {
+      const musicClients = ['WebRemix', 'Music']
+
+      for (const clientName of musicClients) {
+        const musicClient = this.clients[clientName]
+        if (!musicClient) continue
+
+        try {
+          logger(
+            'debug',
+            'YouTube',
+            `Attempting to resolve YouTube Music URL with ${clientName} client.`
+          )
+          const result = await musicClient.resolve(
+            processUrl,
+            sourceType,
+            this.ytContext,
+            this.cipherManager
+          )
+
+          if (
+            result &&
+            (result.loadType === 'track' || result.loadType === 'playlist')
+          ) {
+            logger(
+              'debug',
+              'YouTube',
+              `Successfully resolved YouTube Music URL with ${clientName} client.`
+            )
+            return result
+          }
+
+          const errorMessage =
+            result?.exception?.message ||
+            `${clientName} client returned empty or failed.`
+          clientErrors.push({ client: clientName, message: errorMessage })
+          logger(
+            'debug',
+            'YouTube',
+            `${clientName} client returned empty or failed for Music URL: ${errorMessage}`
+          )
+        } catch (e) {
+          clientErrors.push({
+            client: clientName,
+            message: (e as Error).message
+          })
+          logger(
+            'warn',
+            'YouTube',
+            `${clientName} client threw an exception during Music URL resolve: ${(e as Error).message}`
+          )
+        }
+      }
+
+      const listIdMatch = url.match(/[?&]list=([\w-]+)/)
+      const videoIdMatch = url.match(/[?&]v=([\w-]+)/)
+      const listId = listIdMatch ? listIdMatch[1] : null
+      const videoId = videoIdMatch ? videoIdMatch[1] : null
+      const fallbackId = listId || videoId
+
+      if (fallbackId) {
+        logger(
+          'warn',
+          'YouTube',
+          `Music clients failed for ${fallbackId}. Attempting fallback to standard YouTube client.`
+        )
+        let fallbackUrl: string
+        if (listId) {
+          fallbackUrl = `https://www.youtube.com/playlist?list=${listId}`
+          if (videoId) {
+            fallbackUrl += `&v=${videoId}`
+          }
+          const indexMatch = url.match(/[?&]index=(\d+)/)
+          if (indexMatch) {
+            fallbackUrl += `&index=${indexMatch[1]}`
+          }
+        } else {
+          fallbackUrl = `https://www.youtube.com/watch?v=${videoId}`
+        }
+        const fallbackResult = await this.resolve(fallbackUrl, 'youtube')
+
+        if (
+          fallbackResult &&
+          (fallbackResult.loadType === 'track' ||
+            fallbackResult.loadType === 'playlist')
+        ) {
+          if (
+            fallbackResult.loadType === 'track' &&
+            (fallbackResult.data as { info?: TrackInfo })?.info
+          ) {
+            const { info } = fallbackResult.data as { info: TrackInfo }
+            info.sourceName = 'ytmusic'
+            info.uri = url
+          } else if (
+            fallbackResult.loadType === 'playlist' &&
+            (
+              fallbackResult.data as {
+                tracks?: Array<{ info: TrackInfo }>
+              }
+            )?.tracks
+          ) {
+            for (const track of (
+              fallbackResult.data as {
+                tracks: Array<{ info: TrackInfo }>
+              }
+            ).tracks) {
+              if (track.info) {
+                track.info.sourceName = 'ytmusic'
+                const trackVideoId = track.info.identifier
+                track.info.uri = `https://music.youtube.com/watch?v=${trackVideoId}`
+              }
+            }
+          }
+          return fallbackResult
+        }
+      }
+
+      const msg = 'All music clients and fallback failed for direct Music URL.'
+      logger('error', 'YouTube', msg)
+      return {
+        loadType: 'error',
+        exception: {
+          message: msg,
+          severity: 'fault',
+          cause: 'MusicClientsFailure',
+          errors: clientErrors
+        }
+      }
+    }
+
+    if (urlType === YOUTUBE_CONSTANTS.PLAYLIST) {
+      const androidClient = this.clients.Android
+      if (androidClient) {
+        try {
+          logger(
+            'debug',
+            'YouTube',
+            'Attempting to resolve playlist with Android client.'
+          )
+          const result = await androidClient.resolve(
+            processUrl,
+            sourceType,
+            this.ytContext,
+            this.cipherManager
+          )
+
+          if (
+            result &&
+            (result.loadType === 'track' ||
+              result.loadType === 'playlist' ||
+              result.loadType === 'empty')
+          ) {
+            logger(
+              'debug',
+              'YouTube',
+              'Successfully resolved playlist with Android client.'
+            )
+            return result
+          }
+
+          const errorMessage =
+            (result?.data as { message?: string })?.message ||
+            'Android client failed for playlist.'
+          clientErrors.push({ client: 'Android', message: errorMessage })
+          logger(
+            'debug',
+            'YouTube',
+            'Android client returned empty or failed to resolve playlist.'
+          )
+        } catch (e) {
+          clientErrors.push({
+            client: 'Android',
+            message: (e as Error).message
+          })
+          logger(
+            'warn',
+            'YouTube',
+            `Android client threw an exception during playlist resolve: ${(e as Error).message}`
+          )
+        }
+      } else {
+        clientErrors.push({
+          client: 'Android',
+          message: 'Android client not available.'
+        })
+        logger(
+          'warn',
+          'YouTube',
+          'Android client not available for playlist priority.'
+        )
+      }
+    }
+
+    for (const clientName of clientList) {
+      const client = this.clients[clientName]
+      if (!client) continue
+
+      const oauthRejection = this.rejectOAuthClientWithoutToken(clientName)
+      if (oauthRejection) {
+        clientErrors.push({ client: clientName, message: oauthRejection })
+        logger('debug', 'YouTube', oauthRejection)
+        continue
+      }
+
+      if (!isMusicUrl && clientName === 'Music') continue
+      if (isMusicUrl && clientName !== 'Music' && type !== 'youtube-fallback') {
+        continue
+      }
+      if (
+        type === 'youtube-fallback' &&
+        !['Android', 'Web'].includes(clientName)
+      ) {
+        continue
+      }
+
+      try {
+        logger(
+          'debug',
+          'YouTube',
+          `Attempting to resolve URL with client: ${clientName}`
+        )
+        const result = await client.resolve(
+          processUrl,
+          sourceType,
+          this.ytContext,
+          this.cipherManager,
+          this.reportProxyStatus.bind(this)
+        )
+
+        if (
+          result &&
+          (result.loadType === 'track' ||
+            result.loadType === 'playlist' ||
+            result.loadType === 'empty')
+        ) {
+          logger(
+            'debug',
+            'YouTube',
+            `Successfully resolved URL with client: ${clientName}`
+          )
+          return result
+        }
+
+        const errorMessage =
+          (result?.data as { message?: string })?.message ||
+          'Client returned empty or failed.'
+        clientErrors.push({ client: clientName, message: errorMessage })
+        logger(
+          'debug',
+          'YouTube',
+          `Client ${clientName} returned empty or failed to resolve URL.`
+        )
+      } catch (e) {
+        clientErrors.push({
+          client: clientName,
+          message: (e as Error).message
+        })
+        logger(
+          'warn',
+          'YouTube',
+          `Client ${clientName} threw an exception during resolve: ${(e as Error).message}`
+        )
+      }
+    }
+
+    logger('error', 'YouTube', 'All clients failed to resolve the URL.')
+    return {
+      loadType: 'error',
+      exception: {
+        message: 'All clients failed to resolve the URL.',
+        severity: 'fault',
+        cause: 'All clients failed.',
+        errors: clientErrors
+      }
+    }
+  }
+  async resolveHoloTrack(
+    vanillaTrack: { info: TrackInfo; userData?: unknown },
+    options: {
+      fetchChannelInfo?: boolean
+      resolveExternalLinks?: boolean
+    } = {}
+  ): Promise<{ info: TrackInfo; userData?: unknown }> {
+    try {
+      const { info, userData } = vanillaTrack
+
+      const webClient = this.clients.Web
+      if (!webClient) {
+        logger(
+          'warn',
+          'YouTube',
+          'Web client not available for Holo resolution'
+        )
+        return vanillaTrack
+      }
+
+      const videoId = info.identifier
+      const playerResult = await webClient._makePlayerRequest?.(
+        videoId,
+        this.ytContext,
+        {} as Record<string, string>,
+        this.cipherManager
+      )
+
+      const playerBody = (playerResult as HttpRequestResult | undefined)?.body
+      if (!playerBody || (playerBody as { error?: unknown }).error)
+        return vanillaTrack
+
+      const { buildHoloTrack } = await import('./common.ts')
+
+      const holoTrack = await buildHoloTrack(
+        info,
+        null,
+        info.sourceName === 'ytmusic' ? 'ytmusic' : 'youtube',
+        playerBody as Record<string, unknown>,
+        {
+          fetchChannelInfo: options.fetchChannelInfo ?? false,
+          resolveExternalLinks: options.resolveExternalLinks ?? false,
+          search: {}
+        }
+      )
+
+      if (holoTrack) holoTrack.userData = userData
+      return holoTrack
+    } catch (err) {
+      logger(
+        'error',
+        'YouTube',
+        `Failed to resolve Holo track: ${(err as Error).message}`
+      )
+      return vanillaTrack
+    }
+  }
+  private rejectOAuthClientWithoutToken(clientName: string): string | null {
+    const client = this.clients[clientName]
+    if (client?.requiresOAuth?.() && !client.oauth?.hasRefreshToken?.()) {
+      const settingsKey = clientName === 'AndroidVR_OAUTH' ? clientName : 'TV'
+      return (
+        `Client ${clientName} requires a YouTube refresh token and none is ` +
+        `configured (set sources.youtube.getOAuthToken to '${settingsKey}' to generate one in cluster mode ` +
+        `or set clients.settings.${settingsKey}.refreshToken). Skipping.`
+      )
+    }
+    return null
+  }
+
+  async getTrackUrl(
+    track: TrackInfo,
+    itag?: number | null,
+    forceRefresh = false
+  ): Promise<TrackUrlData> {
+    const cache = this.nodelink.trackCacheManager
+    const target = this.config.targetItag
+    const requested = itag ?? (typeof target === 'number' ? target : undefined)
+    if (
+      !cache?.supportsSharedUpdates ||
+      this.config.proxies?.length ||
+      this.nodelink.options.network?.routePlanner?.ipBlocks?.length ||
+      this.nodelink.options.cluster?.streamTransport?.enabled ||
+      track.uri?.includes('olak=true')
+    )
+      return this._resolveTrackUrl(track, requested, forceRefresh)
+
+    const audioTrackId = (track as TrackInfo & { audioTrackId?: string })
+      .audioTrackId
+    const key =
+      'playback:' +
+      JSON.stringify([
+        track.identifier,
+        requested ?? 'auto',
+        audioTrackId ?? null,
+        this.config.clients.playback,
+        this.config.allowItag ?? [],
+        this.nodelink.options.playback.audio?.quality
+      ])
+    return this._getPlaybackUrl(
+      cache,
+      key,
+      track,
+      requested,
+      audioTrackId,
+      forceRefresh
+    )
+  }
+
+  private async _getPlaybackUrl(
+    cache: TrackCacheManager,
+    key: string,
+    track: TrackInfo,
+    itag?: number,
+    audioTrackId?: string,
+    forceRefresh = false,
+    rejected?: { ref: PlaybackReference; url: string },
+    signal?: AbortSignal
+  ): Promise<TrackUrlData> {
+    signal?.throwIfAborted()
+    const read = () =>
+      cache.get<PlaybackRow>('youtube', key, { shared: true }) ?? {}
+    const generation =
+      rejected?.ref.generation ?? (forceRefresh ? read().generation : undefined)
+    const rejectedHash = rejected ? urlFingerprint(rejected.url) : undefined
+    const needsRefresh = (row: PlaybackRow) =>
+      (forceRefresh || !!rejected) && row.generation === generation
+    const deadline = Date.now() + PLAYBACK_LEASE
+    let waitedFor: string | undefined
+    for (;;) {
+      signal?.throwIfAborted()
+      const current = read()
+      const hit = playbackResult(current, key, itag, audioTrackId)
+      if (hit && !needsRefresh(current)) {
+        playbackEvents.publish({ state: 'hit' })
+        return hit
+      }
+      if (waitedFor && current.failedLease === waitedFor)
+        throw new Error('YouTube URL resolution did not produce a usable URL')
+      if (
+        (current.leaseUntil ?? 0) > Date.now() &&
+        (!rejectedHash ||
+          current.rejected === rejectedHash ||
+          current.generation !== generation)
+      ) {
+        waitedFor = current.lease
+        if (Date.now() >= deadline)
+          throw new Error('YouTube URL resolution timed out')
+        await delay(75, undefined, { signal })
+        continue
+      }
+      const lease = randomUUID()
+      const claimed = changePlaybackRow(cache, key, (row) => {
+        if (rejectedHash && generation)
+          rejectPlaybackRow(row, generation, rejectedHash)
+        if (
+          (hasPlayback(row) && !needsRefresh(row)) ||
+          (row.leaseUntil ?? 0) > Date.now()
+        ) {
+          waitedFor = row.lease
+          return false
+        }
+        if (row.value && !hasPlayback(row))
+          playbackEvents.publish({ state: 'expired' })
+        row.lease = lease
+        row.leaseUntil = Date.now() + PLAYBACK_LEASE
+        return true
+      })
+      if (!claimed) {
+        if (Date.now() >= deadline)
+          throw new Error('YouTube URL resolution timed out')
+        await delay(75, undefined, { signal })
+        continue
+      }
+
+      const resolve = async () => {
+        let result: TrackUrlData
+        try {
+          result = await this._resolveTrackUrl(
+            track,
+            itag,
+            forceRefresh || !!rejected,
+            !!rejected
+          )
+        } catch (error) {
+          changePlaybackRow(cache, key, (current) => {
+            if (current.lease !== lease) return
+            delete current.lease
+            delete current.leaseUntil
+            current.failedLease = lease
+          })
+          throw error
+        }
+        const value = this._playbackValue(result)
+        const row = changePlaybackRow(cache, key, (current) => {
+          if (current.lease !== lease) return current
+          delete current.lease
+          delete current.leaseUntil
+          if (
+            !value ||
+            (current.rejected === urlFingerprint(value.url) &&
+              (current.rejectedUntil ?? 0) > Date.now())
+          ) {
+            if (value || result.exception || rejected)
+              current.failedLease = lease
+            return current
+          }
+
+          const parsed = URL.parse(value.url)
+          const seconds =
+            parsed?.searchParams.get('expire') ??
+            /\/expire\/(\d{10})(?:\/|$)/.exec(parsed?.pathname ?? '')?.[1]
+          const expiresAt = Math.min(
+            Date.now() + PLAYBACK_TTL,
+            seconds && /^\d{10}$/.test(seconds)
+              ? Number(seconds) * 1000 - 15_000
+              : Infinity
+          )
+          if (expiresAt > Date.now()) {
+            current.value = value
+            current.generation = lease
+            current.expiresAt = expiresAt
+          } else current.failedLease = lease
+          return current
+        })
+        const stored = playbackResult(row, key, itag, audioTrackId)
+        if (stored && !needsRefresh(row)) return stored
+        if (rejected || value)
+          throw new Error('YouTube URL resolution did not produce a usable URL')
+        return result
+      }
+      return awaitPlayback(resolve(), signal)
+    }
+  }
+
+  private _playbackValue(result: TrackUrlData): YouTubePlayback | undefined {
+    if (
+      result.exception ||
+      result.newTrack ||
+      !result.url ||
+      (result.protocol !== 'http' && result.protocol !== 'hls') ||
+      typeof result.format !== 'string'
+    )
+      return
+    const data = result.additionalData as TrackUrlAdditionalData | undefined
+    if (data?.proxy) return
+    return {
+      url: result.url,
+      protocol: result.protocol,
+      format: result.format,
+      itag: result.itag,
+      isLive: typeof result.isLive === 'boolean' ? result.isLive : undefined,
+      contentLength: data?.contentLength ?? undefined,
+      client: data?.client
+    }
+  }
+
+  private async _resolveTrackUrl(
+    decodedTrack: TrackInfo,
+    itag?: number | null,
+    forceRefresh = false,
+    sameRecording = false
+  ): Promise<TrackUrlData> {
+    if (!sameRecording && decodedTrack.uri?.includes('olak=true')) {
+      logger(
+        'debug',
+        'YouTube',
+        `Resolving mirrored audio track for official album: ${decodedTrack.identifier}`
+      )
+
+      let searchTitle = decodedTrack.title
+      let searchAuthor = decodedTrack.author
+      if (searchTitle.includes(' - ')) {
+        const parts = searchTitle.split(' - ')
+        if (parts[0] && parts.length > 1) {
+          searchAuthor = parts[0].trim()
+          searchTitle = parts.slice(1).join(' - ').trim()
+        }
+      }
+
+      const query = `${searchAuthor} ${searchTitle}`
+      const searchTrack = {
+        ...decodedTrack,
+        title: searchTitle,
+        author: searchAuthor
+      }
+
+      try {
+        const res = await this.search(query, 'ytmsearch')
+        if (res.loadType === 'search' && res.data.length) {
+          const best = getBestMatch(res.data, searchTrack)
+          if (best) {
+            const urlData = await this.getTrackUrl(
+              best.info as TrackInfo,
+              itag,
+              forceRefresh
+            )
+            return {
+              newTrack: { info: best.info as TrackInfo },
+              url: urlData.url,
+              protocol: urlData.protocol,
+              format:
+                typeof urlData.format === 'string' ? urlData.format : undefined,
+              additionalData: urlData.additionalData,
+              exception: urlData.exception as TrackUrlData['exception']
+            }
+          }
+        }
+      } catch (e) {
+        logger(
+          'warn',
+          'YouTube',
+          `Failed to mirror OLAK track ${decodedTrack.identifier}: ${(e as Error).message}`
+        )
+      }
+    }
+    let clientList = [...this.config.clients.playback]
+    if (!clientList.length) clientList = ['Web']
+    const clientErrors: Array<{ client: string; message: string }> = []
+    const playabilityErrors: Array<{ client: string; message: string }> = []
+
+    const failingClients = this.failingClientsByTrack.get(
+      decodedTrack.identifier
+    )
+
+    for (const clientName of clientList) {
+      if (failingClients?.has(clientName)) {
+        logger(
+          'debug',
+          'YouTube',
+          `Skipping known failing client ${clientName} for track ${decodedTrack.identifier}`
+        )
+        continue
+      }
+
+      const client = this.clients[clientName]
+      if (!client) continue
+
+      const oauthRejection = this.rejectOAuthClientWithoutToken(clientName)
+      if (oauthRejection) {
+        clientErrors.push({ client: clientName, message: oauthRejection })
+        logger('debug', 'YouTube', oauthRejection)
+        continue
+      }
+
+      try {
+        logger(
+          'debug',
+          'YouTube',
+          `Attempting to get track URL for ${decodedTrack.title} with client: ${clientName}`
+        )
+        const proxyToUse = this.getProxy(true)
+        const proxyStartTime = Date.now()
+        const urlData: TrackUrlData = await client.getTrackUrl(
+          decodedTrack,
+          this.ytContext,
+          this.cipherManager,
+          itag,
+          proxyToUse
+        )
+
+        const proxyLatency = Date.now() - proxyStartTime
+
+        if (urlData.exception) {
+          const premiereReason =
+            urlData.exception.cause === 'UpstreamPlayability'
+              ? urlData.exception.message.match(
+                  /Premieres?\s+in\s+[^,.)]+/i
+                )?.[0]
+              : undefined
+          if (premiereReason) {
+            const message = `YouTube track is not currently playable: ${premiereReason}.`
+            logger('info', 'YouTube', message)
+            return {
+              loadType: 'error',
+              exception: {
+                message,
+                severity: 'common',
+                cause: 'UpstreamPlayability'
+              }
+            }
+          }
+
+          if (urlData.exception.cause === 'UpstreamPlayability') {
+            playabilityErrors.push({
+              client: clientName,
+              message: urlData.exception.message
+            })
+          }
+
+          const isNoStream = urlData.exception.cause === 'UpstreamNoStream'
+          const isNotFound = urlData.exception.status === 404
+
+          if (isNoStream || isNotFound) {
+            if (!this.failingClientsByTrack.has(decodedTrack.identifier)) {
+              this.failingClientsByTrack.set(decodedTrack.identifier, new Set())
+            }
+            this.failingClientsByTrack
+              .get(decodedTrack.identifier)
+              ?.add(clientName)
+          }
+
+          this.reportProxyStatus(
+            proxyToUse,
+            false,
+            urlData.exception.status || 500,
+            proxyLatency
+          )
+          clientErrors.push({
+            client: clientName,
+            message: urlData.exception.message
+          })
+          logger(
+            'debug',
+            'YouTube',
+            `Client ${clientName} failed: ${urlData.exception.message}`
+          )
+          continue
+        }
+
+        if (itag && (urlData.itag !== itag || !urlData.url)) continue
+
+        if (urlData.protocol === 'sabr') {
+          this.reportProxyStatus(proxyToUse, true, 200, proxyLatency)
+          const bestAudio = urlData.formats
+            ?.filter((f) => f.mimeType?.includes('audio'))
+            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+
+          if (bestAudio) {
+            urlData.format = bestAudio.mimeType?.includes('webm')
+              ? 'webm/opus'
+              : 'm4a'
+          }
+
+          if (urlData.additionalData) {
+            ;(urlData.additionalData as TrackUrlAdditionalData).client =
+              clientName
+          } else {
+            urlData.additionalData = { client: clientName }
+          }
+
+          return urlData
+        }
+
+        if (urlData.url) {
+          const check: HttpRequestResult = await http1makeRequest(urlData.url, {
+            method: 'GET',
+            headers: { Range: 'bytes=0-0' },
+            streamOnly: true,
+            proxy: proxyToUse as unknown as HttpProxyConfig
+          })
+
+          if (check.stream)
+            (
+              check.stream as NodeJS.ReadableStream & { destroy: () => void }
+            ).destroy()
+
+          this.reportProxyStatus(
+            proxyToUse,
+            !check.error &&
+              (check.statusCode === 200 || check.statusCode === 206),
+            check.statusCode || 0,
+            Date.now() - proxyStartTime
+          )
+
+          if (
+            !check.error &&
+            (check.statusCode === 200 || check.statusCode === 206)
+          ) {
+            let contentLength: number | null = null
+            const headers = check.headers as Record<string, string | undefined>
+            if (headers?.['content-range']) {
+              const match = headers['content-range']?.match(/\/(\d+)/)
+              if (match) contentLength = Number.parseInt(match[1] ?? '0', 10)
+            }
+            if (!contentLength && headers?.['content-length']) {
+              contentLength = Number.parseInt(
+                headers['content-length'] as string,
+                10
+              )
+            }
+
+            logger(
+              'debug',
+              'YouTube',
+              `URL pre-flight check successful for client ${clientName}.`
+            )
+            const result: TrackUrlData = {
+              ...urlData,
+              additionalData: {
+                contentLength,
+                proxy: proxyToUse,
+                itag: urlData.itag,
+                formats: urlData.formats,
+                client: clientName
+              }
+            }
+            return result
+          }
+
+          const errorMessage = `URL pre-flight failed. Status: ${check.statusCode}, Error: ${check.error}`
+          clientErrors.push({
+            client: clientName,
+            message: `Direct URL: ${errorMessage}`
+          })
+          logger('warn', 'YouTube', `Client ${clientName}: ${errorMessage}`)
+
+          if (!itag && check.statusCode === 403 && urlData.hlsUrl) {
+            logger(
+              'warn',
+              'YouTube',
+              `Direct URL 403, attempting HLS fallback for client ${clientName}.`
+            )
+            const hlsCheck: HttpRequestResult = await http1makeRequest(
+              urlData.hlsUrl,
+              {
+                method: 'GET',
+                headers: { Range: 'bytes=0-0' },
+                streamOnly: true,
+                proxy: proxyToUse as unknown as HttpProxyConfig
+              }
+            )
+
+            if (hlsCheck.stream)
+              (
+                hlsCheck.stream as NodeJS.ReadableStream & {
+                  destroy: () => void
+                }
+              ).destroy()
+
+            this.reportProxyStatus(
+              proxyToUse,
+              !hlsCheck.error &&
+                (hlsCheck.statusCode === 200 || hlsCheck.statusCode === 206),
+              hlsCheck.statusCode || 0,
+              Date.now() - proxyStartTime
+            )
+
+            if (
+              !hlsCheck.error &&
+              (hlsCheck.statusCode === 200 || hlsCheck.statusCode === 206)
+            ) {
+              logger(
+                'debug',
+                'YouTube',
+                `HLS fallback check successful for client ${clientName}.`
+              )
+              const result: TrackUrlData = {
+                url: urlData.hlsUrl,
+                protocol: 'hls',
+                format: 'mpegts',
+                additionalData: {
+                  client: clientName,
+                  proxy: proxyToUse
+                }
+              }
+              return result
+            }
+
+            const hlsError = `HLS fallback failed. Status: ${hlsCheck.statusCode}, Error: ${hlsCheck.error}`
+            clientErrors.push({ client: clientName, message: hlsError })
+            logger('warn', 'YouTube', `Client ${clientName}: ${hlsError}`)
+          }
+        } else if (!itag && urlData.hlsUrl) {
+          const hlsCheck: HttpRequestResult = await http1makeRequest(
+            urlData.hlsUrl,
+            {
+              method: 'GET',
+              headers: { Range: 'bytes=0-0' },
+              streamOnly: true,
+              proxy: proxyToUse as unknown as HttpProxyConfig
+            }
+          )
+
+          if (hlsCheck.stream)
+            (
+              hlsCheck.stream as NodeJS.ReadableStream & { destroy: () => void }
+            ).destroy()
+
+          this.reportProxyStatus(
+            proxyToUse,
+            !hlsCheck.error &&
+              (hlsCheck.statusCode === 200 || hlsCheck.statusCode === 206),
+            hlsCheck.statusCode || 0,
+            Date.now() - proxyStartTime
+          )
+
+          if (
+            !hlsCheck.error &&
+            (hlsCheck.statusCode === 200 || hlsCheck.statusCode === 206)
+          ) {
+            logger(
+              'debug',
+              'YouTube',
+              `HLS-only check successful for client ${clientName}.`
+            )
+            const result: TrackUrlData = {
+              url: urlData.hlsUrl,
+              protocol: 'hls',
+              format: 'mpegts',
+              additionalData: {
+                client: clientName,
+                proxy: proxyToUse
+              }
+            }
+            return result
+          }
+
+          const hlsError = `HLS-only check failed. Status: ${hlsCheck.statusCode}, Error: ${hlsCheck.error}`
+          clientErrors.push({ client: clientName, message: hlsError })
+          logger('warn', 'YouTube', `Client ${clientName}: ${hlsError}`)
+        }
+      } catch (e) {
+        clientErrors.push({
+          client: clientName,
+          message: (e as Error).message
+        })
+        logger(
+          'warn',
+          'YouTube',
+          `Client ${clientName} threw an exception in getTrackUrl: ${(e as Error).message}`
+        )
+      }
+    }
+
+    if (
+      !sameRecording &&
+      (decodedTrack as TrackInfo & { audioTrackId?: string }).audioTrackId
+    ) {
+      logger(
+        'warn',
+        'YouTube',
+        `Requested audio track "${(decodedTrack as TrackInfo & { audioTrackId?: string }).audioTrackId}" not found on any client. Falling back to default audio.`
+      )
+
+      const fallbackTrack = { ...decodedTrack } as TrackInfo & {
+        audioTrackId?: string
+      }
+      delete fallbackTrack.audioTrackId
+
+      return this._resolveTrackUrl(fallbackTrack, itag, forceRefresh)
+    }
+
+    const mirrored =
+      !sameRecording &&
+      !itag &&
+      (await this._tryMirrorSourceTrackUrl(decodedTrack, itag, forceRefresh))
+    if (mirrored) return mirrored
+
+    if (playabilityErrors.length > 0) {
+      const upstreamMessage = playabilityErrors[0]?.message ?? ''
+      const reason = upstreamMessage.match(/reason=([^,)]+)/i)?.[1]?.trim()
+      const status = upstreamMessage.match(/status=([^,)]+)/i)?.[1]?.trim()
+      const detail = reason || status
+      const message = detail
+        ? `YouTube track is not currently playable: ${detail}.`
+        : 'YouTube track is not currently playable.'
+      logger('info', 'YouTube', message)
+      return {
+        loadType: 'error',
+        exception: {
+          message,
+          severity: 'common',
+          cause: 'UpstreamPlayability'
+        }
+      }
+    }
+
+    logger(
+      'error',
+      'YouTube',
+      'Failed to get a working track URL from any configured client.'
+    )
+    return {
+      loadType: 'error',
+      exception: {
+        message: 'Failed to get a working track URL from any client.',
+        severity: 'fault',
+        cause: 'All clients failed.'
+      }
+    }
+  }
+  private async _tryMirrorSourceTrackUrl(
+    decodedTrack: TrackInfo,
+    itag?: number | null,
+    forceRefresh = false
+  ): Promise<TrackUrlData | null> {
+    const key = `${decodedTrack?.identifier || ''}:${decodedTrack?.title || ''}:${decodedTrack?.author || ''}`
+    if (this.mirrorFallbackInFlight.has(key)) return null
+
+    const blockedFallbackSources = new Set([
+      'amazonmusic',
+      'anghami',
+      'applemusic',
+      'eternalbox',
+      'flowery',
+      'genius',
+      'google-tts',
+      'http',
+      'instagram',
+      'kwai',
+      'lastfm',
+      'lazypytts',
+      'letrasmus',
+      'local',
+      'pandora',
+      'pinterest',
+      'pipertts',
+      'reddit',
+      'rss',
+      'shazam',
+      'songlink',
+      'spotify',
+      'telegram',
+      'twitch',
+      'tumblr',
+      'twitter',
+      'vimeo'
+    ])
+
+    const configuredFallbackSources = Array.isArray(
+      this.config?.fallbackSources
+    )
+      ? this.config.fallbackSources
+      : []
+
+    const opts = this.nodelink.options as unknown as Record<string, unknown>
+    const searchConfig = opts.search as Record<string, unknown> | undefined
+    const defaultSources = Array.isArray(searchConfig?.defaultSource)
+      ? (searchConfig.defaultSource as string[])
+      : [searchConfig?.defaultSource as string]
+
+    const fallbackOrder = [
+      ...configuredFallbackSources,
+      ...defaultSources,
+      'soundcloud',
+      'tidal',
+      'deezer',
+      'jiosaavn',
+      'qobuz',
+      'gaana',
+      'vkmusic',
+      'yandexmusic',
+      'audiomack',
+      'bandcamp',
+      'audius',
+      'mixcloud',
+      'bilibili',
+      'bluesky',
+      'nicovideo'
+    ].filter((name, index, arr) => {
+      const source = this.nodelink.sources?.getSource(name)
+      const sourcesConfig = (opts.sources ?? {}) as Record<
+        string,
+        { enabled?: boolean; hifiApis?: string[] } | undefined
+      >
+      return (
+        typeof name === 'string' &&
+        name.length > 0 &&
+        arr.indexOf(name) === index &&
+        !['youtube', 'ytmusic'].includes(name) &&
+        !blockedFallbackSources.has(name) &&
+        sourcesConfig[name]?.enabled &&
+        (name !== 'tidal' ||
+          sourcesConfig.tidal?.hifiApis?.some((api) =>
+            /^https?:\/\//i.test(api)
+          )) &&
+        (source
+          ? !!source.search && !!source.getTrackUrl
+          : this.nodelink.sources?.hasSource?.(name))
+      )
+    })
+
+    if (fallbackOrder.length === 0) return null
+
+    const query =
+      `${decodedTrack?.title || ''} ${decodedTrack?.author || ''}`.trim()
+    if (!query) return null
+
+    this.mirrorFallbackInFlight.add(key)
+    try {
+      for (const fallbackSource of fallbackOrder) {
+        try {
+          const search = await this.nodelink.sources?.search(
+            fallbackSource,
+            query
+          )
+          if (
+            search?.loadType !== 'search' ||
+            !Array.isArray(search.data) ||
+            search.data.length === 0
+          ) {
+            continue
+          }
+
+          const candidates = [...search.data]
+          const maxCandidates = Math.min(candidates.length, 5)
+          let attemptedCandidates = 0
+
+          while (attemptedCandidates < maxCandidates) {
+            const bestMatch = getBestMatch(candidates, decodedTrack, {
+              minScore: 300
+            })
+            const bestInfo = (bestMatch as { info?: TrackInfo } | null)?.info
+            if (
+              !bestMatch ||
+              !bestInfo ||
+              ['youtube', 'ytmusic'].includes(bestInfo.sourceName)
+            ) {
+              break
+            }
+
+            const candidateIndex = candidates.indexOf(bestMatch)
+            if (candidateIndex >= 0) candidates.splice(candidateIndex, 1)
+            attemptedCandidates++
+
+            try {
+              const stream = await this.nodelink.sources?.getTrackUrl(
+                bestInfo,
+                itag ?? undefined,
+                forceRefresh
+              )
+              if (!(stream as TrackUrlData)?.exception) {
+                logger(
+                  'warn',
+                  'YouTube',
+                  `Fallback source succeeded via ${bestInfo.sourceName} for "${bestInfo.title}".`
+                )
+                return {
+                  ...(stream as TrackUrlData),
+                  newTrack: bestMatch as { info: TrackInfo }
+                }
+              }
+              logger(
+                'debug',
+                'YouTube',
+                `Mirror candidate ${bestInfo.sourceName}:${bestInfo.identifier} was not playable: ${(stream as TrackUrlData)?.exception?.message || 'no stream URL returned'}`
+              )
+            } catch (error) {
+              logger(
+                'debug',
+                'YouTube',
+                `Mirror candidate ${bestInfo.sourceName}:${bestInfo.identifier} failed: ${error instanceof Error ? error.message : String(error)}`
+              )
+            }
+          }
+        } catch (e) {
+          logger(
+            'debug',
+            'YouTube',
+            `Fallback source ${fallbackSource} failed: ${(e as Error).message}`
+          )
+        }
+      }
+    } finally {
+      this.mirrorFallbackInFlight.delete(key)
+    }
+
+    return null
+  }
+  private async _openCachedPlayback(
+    track: TrackInfo,
+    url: string,
+    protocol: string,
+    data: PlaybackData,
+    ref: PlaybackReference
+  ): Promise<StreamResult> {
+    const { signal } = data
+    const cache = this.nodelink.trackCacheManager
+    const open = async (link: string, options: PlaybackData) => {
+      signal?.throwIfAborted()
+      const result = await awaitPlayback(
+        this.loadStream(track, link, protocol, {
+          ...options,
+          youtubePlayback: undefined,
+          fixedUrl: true
+        }),
+        signal,
+        (late) => late.stream?.destroy()
+      )
+      const stream = result.stream
+      if (!stream) {
+        const failure = new Error(
+          result.exception?.message ?? 'YouTube stream unavailable'
+        )
+        throw rejectionFrom(failure) ?? failure
+      }
+      try {
+        await awaitPlayback(
+          new Promise<void>((resolve, reject) => {
+            const finish = (error?: Error) => {
+              stream.off('readable', readable)
+              stream.off('error', finish)
+              stream.off('close', closed)
+              if (error) reject(error)
+              else resolve()
+            }
+            const readable = () => {
+              if (stream.readableLength) finish()
+              else if (stream.readableEnded) closed()
+            }
+            const closed = () =>
+              finish(
+                stream.errored ??
+                  new Error('YouTube stream closed before audio')
+              )
+            stream.on('readable', readable)
+            stream.once('error', finish)
+            stream.once('close', closed)
+            if (stream.destroyed) closed()
+            else readable()
+          }),
+          signal
+        )
+        signal?.throwIfAborted()
+        if (signal) {
+          const abort = () => stream.destroy()
+          signal.addEventListener('abort', abort, { once: true })
+          stream.once('close', () => signal.removeEventListener('abort', abort))
+        }
+        const used = options.youtubePlayback
+        stream.once('error', (error) => {
+          if (!cache || !used || !rejectionFrom(error) || signal?.aborted)
+            return
+          try {
+            changePlaybackRow(cache, used.key, (row) =>
+              rejectPlaybackRow(row, used.generation, urlFingerprint(link))
+            )
+          } catch {
+            playbackEvents.publish({ state: 'refresh_failed' })
+          }
+        })
+        playbackEvents.publish({ state: 'opened' })
+        return result
+      } catch (error) {
+        stream.destroy()
+        throw rejectionFrom(error) ?? error
+      }
+    }
+
+    try {
+      signal?.throwIfAborted()
+      try {
+        if (ref.expiresAt <= Date.now()) {
+          playbackEvents.publish({ state: 'expired' })
+          throw new RejectedPlaybackUrl('YouTube media URL expired')
+        }
+        return await open(url, data)
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (!(error instanceof RejectedPlaybackUrl)) throw error
+      }
+      if (!cache?.supportsSharedUpdates)
+        throw new Error('Shared track cache is unavailable')
+      try {
+        const replacement = await this._getPlaybackUrl(
+          cache,
+          ref.key,
+          track,
+          ref.itag,
+          ref.audioTrackId,
+          true,
+          { ref, url },
+          signal
+        )
+        const next = replacement.additionalData as PlaybackData | undefined
+        if (
+          !replacement.url ||
+          replacement.url === url ||
+          !next?.youtubePlayback ||
+          replacement.protocol !== protocol ||
+          replacement.format !== ref.format ||
+          replacement.itag !== data.itag
+        )
+          throw new Error('YouTube URL renewal did not find the same format')
+        try {
+          return await open(replacement.url, { ...data, ...next })
+        } catch (error) {
+          if (error instanceof RejectedPlaybackUrl && !signal?.aborted) {
+            const generation = next.youtubePlayback.generation
+            const fingerprint = urlFingerprint(replacement.url)
+            changePlaybackRow(cache, ref.key, (row) =>
+              rejectPlaybackRow(row, generation, fingerprint)
+            )
+          }
+          throw error
+        }
+      } catch (error) {
+        if (!signal?.aborted)
+          playbackEvents.publish({ state: 'refresh_failed' })
+        throw error
+      }
+    } catch (error) {
+      const detail =
+        error instanceof Error ? error.message.slice(0, 160) : String(error)
+      if (!signal?.aborted) {
+        logger(
+          'warn',
+          'YouTube',
+          `Failed to open cached playback for "${track.title}": ${detail}`
+        )
+      }
+      return {
+        exception: {
+          message: signal?.aborted
+            ? 'YouTube playback cancelled'
+            : `YouTube media could not be opened (${detail})`,
+          severity: 'fault',
+          cause: 'Upstream'
+        }
+      }
+    }
+  }
+
+  async loadStream(
+    decodedTrack: TrackInfo,
+    url: string,
+    protocol: string,
+    additionalData?: PlaybackData
+  ): Promise<StreamResult> {
+    if (additionalData?.youtubePlayback) {
+      return this._openCachedPlayback(
+        decodedTrack,
+        url,
+        protocol,
+        additionalData,
+        additionalData.youtubePlayback
+      )
+    }
+
+    logger(
+      'debug',
+      'YouTube',
+      `Loading stream for "${decodedTrack.title}" with protocol ${protocol}`
+    )
+
+    const cancelSignal: CancelSignal = { aborted: false }
+    const streamKey: string | symbol =
+      additionalData?.streamKey || Symbol('streamKey')
+    this.activeStreams.set(streamKey, cancelSignal)
+
+    try {
+      if (protocol === 'sabr') {
+        return await this._loadSabrStream(
+          decodedTrack,
+          additionalData ?? ({} as TrackUrlAdditionalData),
+          cancelSignal,
+          streamKey
+        )
+      }
+
+      if (protocol === 'hls') {
+        return this._loadHlsStream(url, cancelSignal, streamKey)
+      }
+
+      if (!url) throw new Error('No direct URL')
+
+      if (additionalData?.itag === 18) {
+        const proxy = (additionalData.proxy || this.getProxy()) as
+          | HttpProxyConfig
+          | undefined
+        const seekMs = additionalData.startTime ?? 0
+        const { openMp4HttpAudio } = await import(
+          '../../playback/processing/streamProcessor.ts'
+        )
+        const audio = await openMp4HttpAudio(
+          url,
+          proxy,
+          seekMs / 1000,
+          additionalData.fixedUrl
+            ? undefined
+            : async () => {
+                if (cancelSignal.aborted)
+                  throw new Error('YouTube MP4 playback cancelled')
+                const replacement = await this.getTrackUrl(
+                  decodedTrack,
+                  18,
+                  true
+                )
+                if (
+                  replacement.exception ||
+                  !replacement.url ||
+                  replacement.itag !== 18
+                ) {
+                  throw new Error('No matching itag 18 URL for MP4 recovery')
+                }
+                return {
+                  url: replacement.url,
+                  proxy: (replacement.additionalData?.proxy ||
+                    this.getProxy()) as HttpProxyConfig | undefined
+                }
+              },
+          this.nodelink.options.playback?.audio?.resamplingQuality || 'fastest',
+          additionalData.signal,
+          false
+        )
+        if (audio) {
+          if (cancelSignal.aborted) {
+            audio.stream.destroy()
+            throw new Error('YouTube MP4 playback cancelled')
+          }
+          audio.stream.once('close', () => {
+            cancelSignal.aborted = true
+            this.activeStreams.delete(streamKey)
+          })
+          return audio
+        }
+        if (seekMs > 0)
+          throw new Error('MP4 seek requires an HTTP Range source')
+        if (additionalData.fixedUrl)
+          return await this._loadDirectStream(
+            url,
+            decodedTrack,
+            cancelSignal,
+            streamKey,
+            additionalData
+          )
+      }
+
+      let contentLength = additionalData?.contentLength ?? null
+
+      if (!additionalData?.fixedUrl && !contentLength) {
+        const testResponse = await http1makeRequest(url, {
+          method: 'HEAD',
+          timeout: 5000
+        })
+
+        const headers = testResponse.headers as Record<
+          string,
+          string | undefined
+        >
+        if (headers?.['content-length']) {
+          contentLength = Number.parseInt(headers['content-length'] ?? '0', 10)
+        }
+
+        if (testResponse.statusCode === 403) {
+          throw new Error('URL returned 403 Forbidden')
+        }
+
+        if (!contentLength) {
+          const rangeResponse = await http1makeRequest(url, {
+            method: 'GET',
+            headers: { Range: 'bytes=0-0' },
+            streamOnly: true,
+            proxy: this.getProxy() as unknown as HttpProxyConfig
+          })
+
+          if (rangeResponse.stream)
+            (
+              rangeResponse.stream as NodeJS.ReadableStream & {
+                destroy: () => void
+              }
+            ).destroy()
+
+          const rangeHeaders = rangeResponse.headers as Record<
+            string,
+            string | undefined
+          >
+          if (rangeHeaders?.['content-range']) {
+            const match = rangeHeaders['content-range']?.match(/\/(\d+)/)
+            if (match) contentLength = Number.parseInt(match[1] ?? '0', 10)
+          }
+        }
+      }
+
+      if (contentLength && contentLength > 0) {
+        logger(
+          'debug',
+          'YouTube',
+          `Using Chunked HTTP buffering for ${decodedTrack.title} (${Math.round(contentLength / 1024 / 1024)}MB)`
+        )
+        return this._streamChunkedHttp(
+          url,
+          contentLength,
+          decodedTrack,
+          cancelSignal,
+          streamKey,
+          additionalData
+        )
+      }
+
+      if (additionalData?.fixedUrl && (additionalData.startTime ?? 0) > 0)
+        throw new Error('YouTube seek requires a known range source')
+      return await this._loadDirectStream(
+        url,
+        decodedTrack,
+        cancelSignal,
+        streamKey,
+        additionalData
+      )
+    } catch (e) {
+      this.activeStreams.delete(streamKey)
+      if (additionalData?.fixedUrl) {
+        const error = rejectionFrom(e) ?? e
+        throw error
+      }
+      logger(
+        'error',
+        'YouTube',
+        `Error loading stream for ${decodedTrack.identifier}: ${(e as Error).message}`
+      )
+      return {
+        exception: {
+          message: (e as Error).message,
+          severity: 'fault',
+          cause: 'Upstream'
+        }
+      }
+    }
+  }
+  private async _loadSabrStream(
+    decodedTrack: TrackInfo,
+    additionalData: TrackUrlAdditionalData,
+    _cancelSignal: CancelSignal,
+    streamKey: string | symbol
+  ): Promise<StreamResult> {
+    const sabrConfig: SabrStreamConfig = {
+      videoId: decodedTrack.identifier,
+      accessToken: additionalData.accessToken,
+      visitorData: additionalData.visitorData,
+      serverAbrStreamingUrl: additionalData.serverAbrStreamingUrl,
+      videoPlaybackUstreamerConfig: additionalData.videoPlaybackUstreamerConfig,
+      poToken: additionalData.poToken,
+      clientInfo: additionalData.clientInfo,
+      formats: additionalData.formats,
+      startTime: additionalData.startTime ?? 0,
+      positionCallback: additionalData.positionCallback,
+      playbackPaused: additionalData.playbackPaused,
+      previousSession: additionalData.previousSession
+    }
+    const sabr = new SabrStream(sabrConfig)
+
+    const stream = new PassThrough()
+    const guildIdForStream = (
+      additionalData as unknown as Record<string, unknown>
+    ).guildId as string | undefined
+    this.activeSabrStreams.set(streamKey, {
+      guildId: guildIdForStream,
+      sabr: sabr as unknown as { destroy: (err?: Error) => void },
+      stream
+    })
+    let readyResolved = false
+    let readyResolve: () => void
+    let readyReject: (err: Error) => void
+    const ready = new Promise<void>((resolve, reject) => {
+      readyResolve = resolve
+      readyReject = reject
+    })
+    let isRecovering = false
+
+    sabr.once('mediaProgress', () => {
+      if (readyResolved) return
+      readyResolved = true
+      readyResolve()
+    })
+
+    sabr.on('data', (chunk: Buffer) => {
+      if (!stream.write(chunk)) {
+        sabr.pause()
+      }
+    })
+    const onSabrDrain = () => sabr.resume()
+    stream.on('drain', onSabrDrain)
+
+    sabr.on('end', () => {
+      if (!readyResolved) {
+        readyResolved = true
+        readyReject(new Error('SABR stream ended before data'))
+      }
+      stream.end()
+    })
+    sabr.on('finishBuffering', () => stream.emit('finishBuffering'))
+    sabr.on(
+      'stall',
+      async (reason: string = 'starvation', recoveryGeneration?: number) => {
+        if (
+          isRecovering ||
+          stream.destroyed ||
+          sabr.destroyed ||
+          _cancelSignal.aborted
+        )
+          return
+
+        isRecovering = true
+        const generation =
+          recoveryGeneration ?? sabr.getMediaProgressGeneration()
+        try {
+          logger(
+            'warn',
+            'YouTube',
+            `SABR ${reason} recovery requested for ${decodedTrack.title}. Refreshing session...`
+          )
+          const newUrlData = await this.getTrackUrl(decodedTrack, null, true)
+          if (newUrlData?.protocol !== 'sabr') {
+            throw new Error('No SABR session available for recovery')
+          }
+
+          if (!sabr.canCommitRecovery(generation)) {
+            logger(
+              'debug',
+              'YouTube',
+              `Discarding stale SABR replacement for ${decodedTrack.title}; media advanced during recovery.`
+            )
+            sabr.cancelRecovery()
+            return
+          }
+
+          const ad = (newUrlData.additionalData || {}) as TrackUrlAdditionalData
+          sabr.clearBuffers()
+          sabr.updateSession({
+            serverAbrStreamingUrl: ad.serverAbrStreamingUrl || newUrlData.url,
+            videoPlaybackUstreamerConfig: ad.videoPlaybackUstreamerConfig,
+            poToken: ad.poToken,
+            visitorData: ad.visitorData,
+            clientInfo: ad.clientInfo,
+            formats: ad.formats,
+            userAgent: ad.userAgent,
+            playbackCookie: ad.playbackCookie
+          })
+        } catch (err) {
+          logger(
+            'warn',
+            'YouTube',
+            `SABR recovery failed: ${(err as Error).message}`
+          )
+          if (!readyResolved) {
+            readyResolved = true
+            readyReject(err as Error)
+            if (!stream.destroyed) stream.destroy()
+          } else if (!stream.destroyed) {
+            stream.destroy(err as Error)
+          }
+        } finally {
+          isRecovering = false
+        }
+      }
+    )
+    sabr.on('error', async (err: Error) => {
+      logger('error', 'YouTube', `SABR stream error: ${err.message}`)
+      if (!readyResolved) {
+        readyResolved = true
+        readyReject(err)
+        if (!stream.destroyed) stream.destroy()
+        return
+      }
+
+      if (!stream.destroyed) stream.destroy(err)
+    })
+
+    const originalDestroy = stream.destroy.bind(stream)
+    let isDestroying = false
+    stream.destroy = ((err?: Error) => {
+      if (isDestroying) return stream
+      isDestroying = true
+      _cancelSignal.aborted = true
+      stream.removeListener('drain', onSabrDrain)
+      sabr.destroy(err)
+      this.activeStreams.delete(streamKey)
+      this.activeSabrStreams.delete(streamKey)
+      originalDestroy(err)
+      return stream
+    }) as typeof stream.destroy
+
+    stream.once('close', () => {
+      if (isDestroying) return
+      isDestroying = true
+      _cancelSignal.aborted = true
+      stream.removeListener('drain', onSabrDrain)
+      sabr.destroy()
+      this.activeStreams.delete(streamKey)
+      this.activeSabrStreams.delete(streamKey)
+    })
+
+    ;(stream as unknown as Record<string, unknown>)._sabrStream = sabr
+    ;(stream as unknown as Record<string, unknown>).beginSeekHandoff = () => {
+      if (isDestroying || stream.destroyed) return Promise.resolve(null)
+      return sabr.beginSeekHandoff()
+    }
+    ;(stream as unknown as Record<string, unknown>).cancelSeekHandoff = () => {
+      if (!isDestroying && !stream.destroyed) sabr.cancelSeekHandoff()
+    }
+
+    const bestAudio = (additionalData.formats ?? [])
+      .filter((f) => f.mimeType?.includes('audio'))
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+
+    if (!bestAudio) {
+      stream.destroy(new Error('No audio format available in SABR stream'))
+      throw new Error('No audio format available in SABR stream')
+    }
+
+    sabr.start(bestAudio.itag)
+
+    const type = bestAudio.mimeType?.includes('webm') ? 'webm/opus' : 'm4a'
+
+    await ready
+    return { stream, type }
+  }
+  private _loadHlsStream(
+    url: string,
+    cancelSignal: CancelSignal,
+    streamKey: string | symbol
+  ): StreamResult {
+    const playerScriptPromise = this.cipherManager.getCachedPlayerScript()
+    const stream = new HLSHandler(url, {
+      type: 'mpegts',
+      localAddress: this.nodelink.routePlanner?.getIP?.(),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+        Referer: 'https://www.youtube.com/',
+        Origin: 'https://www.youtube.com'
+      },
+      onResolveUrl: async (segmentUrl: string): Promise<string | null> => {
+        if (segmentUrl.includes('/n/')) {
+          const nToken = segmentUrl.match(/\/n\/([^/]+)/)?.[1]
+          const playerScript = await playerScriptPromise
+          if (nToken && playerScript) {
+            try {
+              return await this.cipherManager.resolveUrl(
+                segmentUrl,
+                null,
+                nToken,
+                null,
+                playerScript
+              )
+            } catch (err) {
+              logger(
+                'warn',
+                'YouTube',
+                `Failed to resolve n-token: ${(err as Error).message}`
+              )
+            }
+          }
+        }
+        return null
+      }
+    })
+
+    const originalDestroy = stream.destroy.bind(stream)
+    stream.destroy = ((err?: Error) => {
+      if (cancelSignal.aborted) return stream
+      cancelSignal.aborted = true
+      this.activeStreams.delete(streamKey)
+      originalDestroy(err)
+      return stream
+    }) as typeof stream.destroy
+
+    return { stream }
+  }
+  private async _loadDirectStream(
+    url: string,
+    _decodedTrack: TrackInfo,
+    cancelSignal: CancelSignal,
+    streamKey: string | symbol,
+    additionalData?: PlaybackData
+  ): Promise<StreamResult> {
+    const fetchStartTime = Date.now()
+    const response = await http1makeRequest(url, {
+      method: 'GET',
+      streamOnly: true,
+      proxy: (additionalData?.proxy ||
+        this.getProxy()) as unknown as HttpProxyConfig,
+      timeout: 20000,
+      signal: additionalData?.signal
+    })
+
+    this.reportProxyStatus(
+      (additionalData?.proxy || this.getProxy(false)) as
+        | ProxySnapshot
+        | undefined,
+      !response.error &&
+        (response.statusCode === 200 || response.statusCode === 206),
+      response.statusCode || 0,
+      Date.now() - fetchStartTime
+    )
+
+    if (
+      additionalData?.signal?.aborted ||
+      response.error ||
+      (response.statusCode !== 200 &&
+        (additionalData?.fixedUrl || response.statusCode !== 206))
+    ) {
+      ;(response.stream as Readable | undefined)?.destroy()
+      additionalData?.signal?.throwIfAborted()
+      throw new Error(`HTTP status ${response.statusCode}`)
+    }
+
+    const responseStream = response.stream as NodeJS.ReadableStream & {
+      destroyed: boolean
+      destroy: () => void
+      pause: () => void
+      resume: () => void
+      removeAllListeners: () => void
+    }
+
+    const stream = new PassThrough()
+    ;(stream as unknown as Record<string, unknown>).responseStream =
+      responseStream
+
+    let cleanedUp = false
+    const onDrain = () => {
+      if (!responseStream.destroyed) responseStream.resume()
+    }
+    const cleanup = () => {
+      if (cleanedUp) return
+      cleanedUp = true
+      cancelSignal.aborted = true
+      stream.removeListener('drain', onDrain)
+      responseStream.removeAllListeners()
+      if (!responseStream.destroyed) responseStream.destroy()
+      this.activeStreams.delete(streamKey)
+      stream.removeListener('close', cleanup)
+    }
+
+    responseStream.on('data', (chunk: Buffer) => {
+      if (!stream.write(chunk)) {
+        responseStream.pause()
+      }
+    })
+
+    stream.on('drain', onDrain)
+
+    responseStream.on('end', () => {
+      cleanup()
+      if (!stream.writableEnded) {
+        stream.emit('finishBuffering')
+        stream.end()
+      }
+    })
+
+    responseStream.on('error', (error: Error & { code?: string }) => {
+      cleanup()
+
+      if (error.message === 'aborted' || error.code === 'ECONNRESET') {
+        logger('debug', 'YouTube', 'Client disconnected from stream')
+        if (!stream.destroyed) stream.destroy()
+        return
+      }
+
+      logger('error', 'YouTube', `Stream error: ${error.message}`)
+      if (!stream.destroyed) {
+        stream.emit('error', new Error(`Stream failed: ${error.message}`))
+        stream.destroy()
+      }
+    })
+
+    const originalDestroy = stream.destroy.bind(stream)
+    stream.destroy = ((err?: Error) => {
+      cleanup()
+      originalDestroy(err)
+      return stream
+    }) as typeof stream.destroy
+
+    stream.once('close', cleanup)
+
+    return { stream }
+  }
+  private _streamWithRangeRequests(
+    url: string,
+    contentLength: number,
+    decodedTrack: TrackInfo,
+    cancelSignal: CancelSignal,
+    streamKey: string | symbol,
+    additionalData?: TrackUrlAdditionalData
+  ): StreamResult {
+    const stream = new PassThrough({ highWaterMark: CHUNK_SIZE * 2 })
+    let position = 0
+    let errors = 0
+    let refreshes = 0
+    let currentUrl = url
+    let destroyed = false
+    let fetching = false
+    let activeRequest:
+      | (NodeJS.ReadableStream & {
+          destroyed: boolean
+          destroy: () => void
+          pause: () => void
+          resume: () => void
+          removeListener: (
+            event: string,
+            listener: (...args: unknown[]) => void
+          ) => void
+          on: (event: string, listener: (...args: unknown[]) => void) => void
+        })
+      | null = null
+    let recoverTimeout: ReturnType<typeof setTimeout> | null = null
+    let currentAdditionalData = additionalData
+    let currentItag = currentAdditionalData?.itag
+    let availableFormats = currentAdditionalData?.formats || []
+    const failedItags = new Set<number>()
+    const _isRecovering = false
+
+    const cleanup = () => {
+      if (destroyed) return
+      destroyed = true
+      cancelSignal.aborted = true
+
+      stream.removeListener('drain', onDrain)
+      stream.removeListener('close', cleanup)
+      stream.removeListener('end', cleanup)
+      stream.removeListener('error', cleanup)
+
+      if (activeRequest) {
+        activeRequest.removeAllListeners()
+        if (!activeRequest.destroyed) activeRequest.destroy()
+        activeRequest = null
+      }
+
+      if (recoverTimeout) {
+        clearTimeout(recoverTimeout)
+        recoverTimeout = null
+      }
+
+      this.activeStreams.delete(streamKey)
+    }
+
+    const onDrain = () => {
+      if (destroyed || cancelSignal.aborted) return
+      if (activeRequest && !activeRequest.destroyed) {
+        activeRequest.resume()
+      }
+      if (!fetching && position < contentLength) {
+        fetchNext()
+      }
+    }
+
+    stream.on('drain', onDrain)
+    stream.once('close', cleanup)
+    stream.once('end', cleanup)
+    stream.once('error', cleanup)
+
+    const fetchNext = async () => {
+      if (destroyed || cancelSignal.aborted || stream.destroyed) {
+        cleanup()
+        return
+      }
+
+      if (position >= contentLength) {
+        if (!stream.writableEnded) {
+          stream.emit('finishBuffering')
+          stream.end()
+        }
+        cleanup()
+        return
+      }
+
+      if (fetching) return
+      fetching = true
+
+      const start = position
+      const end = Math.min(start + CHUNK_SIZE - 1, contentLength - 1)
+
+      try {
+        const fetchStartTime = Date.now()
+        const result = await http1makeRequest(currentUrl, {
+          method: 'GET',
+          headers: { Range: `bytes=${start}-${end}` },
+          streamOnly: true,
+          proxy: (currentAdditionalData?.proxy ||
+            this.getProxy()) as unknown as HttpProxyConfig,
+          timeout: 20000
+        })
+
+        const responseStream = result.stream as typeof activeRequest
+        const { error, statusCode } = result
+
+        this.reportProxyStatus(
+          (currentAdditionalData?.proxy || this.getProxy(false)) as
+            | ProxySnapshot
+            | undefined,
+          !error && (statusCode === 200 || statusCode === 206),
+          statusCode || 0,
+          Date.now() - fetchStartTime
+        )
+
+        if (destroyed || cancelSignal.aborted) {
+          if (responseStream && !responseStream.destroyed) {
+            responseStream.destroy()
+          }
+          fetching = false
+          return
+        }
+
+        const rs = responseStream as NonNullable<typeof responseStream>
+        activeRequest = rs
+
+        if (error || (statusCode !== 200 && statusCode !== 206)) {
+          if (
+            statusCode === 403 ||
+            statusCode === 404 ||
+            (statusCode ?? 0) >= 500
+          ) {
+            logger(
+              'warn',
+              'YouTube',
+              `Got ${statusCode} at pos ${position} → forcing recovery`
+            )
+            fetching = false
+            recover({
+              message: `HTTP ${statusCode}`,
+              statusCode,
+              name: 'Error'
+            })
+            return
+          }
+          throw new Error(`Range request failed: ${statusCode}`)
+        }
+
+        const onData = (chunk: Buffer) => {
+          if (destroyed || cancelSignal.aborted) {
+            rs.destroy()
+            return
+          }
+          if (refreshes > 0) refreshes = 0
+          position += chunk.length
+          if (!stream.write(chunk)) {
+            rs.pause()
+          }
+        }
+
+        const onEnd = () => {
+          cleanupRequestListeners()
+          activeRequest = null
+          fetching = false
+          if (!destroyed && !cancelSignal.aborted && position < contentLength) {
+            setImmediate(fetchNext)
+          } else if (!stream.writableEnded && position >= contentLength) {
+            stream.emit('finishBuffering')
+            stream.end()
+            cleanup()
+          }
+        }
+
+        const onError = (err: Error & { code?: string }) => {
+          cleanupRequestListeners()
+          activeRequest = null
+          fetching = false
+          if (!destroyed && !cancelSignal.aborted) {
+            logger(
+              'warn',
+              'YouTube',
+              `Range request error at pos ${position}: ${err.message}`
+            )
+            const isAborted =
+              err.message === 'aborted' || err.code === 'ECONNRESET'
+            if (++errors >= MAX_RETRIES || isAborted) {
+              if (isAborted)
+                logger(
+                  'warn',
+                  'YouTube',
+                  'Connection aborted, forcing immediate recovery with new URL.'
+                )
+              recover(err)
+            } else {
+              const timeout = setTimeout(
+                fetchNext,
+                Math.min(1000 * 2 ** (errors - 1), 5000)
+              )
+              timeout.unref?.()
+            }
+          }
+        }
+
+        const cleanupRequestListeners = () => {
+          rs.removeListener('data', onData as (...args: unknown[]) => void)
+          rs.removeListener('end', onEnd as (...args: unknown[]) => void)
+          rs.removeListener('error', onError as (...args: unknown[]) => void)
+        }
+
+        rs.on('data', onData as (...args: unknown[]) => void)
+        rs.on('end', onEnd as (...args: unknown[]) => void)
+        rs.on('error', onError as (...args: unknown[]) => void)
+      } catch (err) {
+        activeRequest = null
+        fetching = false
+        if (!destroyed && !cancelSignal.aborted) {
+          logger(
+            'warn',
+            'YouTube',
+            `Range request exception at pos ${position}: ${(err as Error).message}`
+          )
+          const isAborted =
+            (err as Error).message === 'aborted' ||
+            (err as Error & { code?: string }).code === 'ECONNRESET'
+          if (++errors >= MAX_RETRIES || isAborted) {
+            if (isAborted)
+              logger(
+                'warn',
+                'YouTube',
+                'Connection aborted, forcing immediate recovery with new URL.'
+              )
+            recover(err as Error)
+          } else {
+            const timeout = setTimeout(
+              fetchNext,
+              Math.min(1000 * 2 ** (errors - 1), 5000)
+            )
+            timeout.unref?.()
+          }
+        }
+      }
+    }
+
+    const recover = async (causeError?: Error & { statusCode?: number }) => {
+      if (destroyed || cancelSignal.aborted) return
+
+      const isForbidden =
+        causeError?.message?.includes('403') || causeError?.statusCode === 403
+      const isAborted =
+        causeError?.message === 'aborted' ||
+        (causeError as Error & { code?: string })?.code === 'ECONNRESET'
+
+      if (!isForbidden && refreshes === 0) {
+        logger(
+          'debug',
+          'YouTube',
+          `Retrying same URL for recovery first (cause: ${causeError?.message})...`
+        )
+        errors = 0
+        fetching = false
+        fetchNext()
+        refreshes++
+        return
+      }
+
+      if (++refreshes > MAX_URL_REFRESH) {
+        logger('error', 'YouTube', 'Max URL refresh attempts reached')
+        if (!stream.destroyed) {
+          stream.destroy(new Error('Failed to recover stream'))
+        }
+        return
+      }
+
+      if (stream.destroyed || stream.writableEnded) {
+        cleanup()
+        return
+      }
+
+      if (isAborted && stream.writableNeedDrain) {
+        logger(
+          'debug',
+          'YouTube',
+          `Stream is paused/backed up, waiting for drain before recovery (cause: ${causeError?.message})`
+        )
+        await new Promise<void>((resolve) => {
+          const onDrainOrEnd = () => {
+            cleanupListeners()
+            resolve()
+          }
+          const cleanupListeners = () => {
+            stream.off('drain', onDrainOrEnd)
+            stream.off('close', onDrainOrEnd)
+            stream.off('error', onDrainOrEnd)
+          }
+          stream.once('drain', onDrainOrEnd)
+          stream.once('close', onDrainOrEnd)
+          stream.once('error', onDrainOrEnd)
+        })
+        if (destroyed || cancelSignal.aborted || stream.destroyed) return
+      }
+
+      try {
+        let itagToTry: number | null = null
+
+        if (refreshes > 2 && currentItag) {
+          failedItags.add(currentItag)
+          logger(
+            'warn',
+            'YouTube',
+            `Itag ${currentItag} failed consistently. Attempting quality fallback...`
+          )
+
+          const currentMime =
+            currentAdditionalData?.formats?.find((f) => f.itag === currentItag)
+              ?.mimeType || ''
+          const isWebm = currentMime.includes('webm')
+
+          const otherAudioFormats = availableFormats
+            .filter(
+              (f) =>
+                f.itag !== currentItag &&
+                !failedItags.has(f.itag) &&
+                f.mimeType?.includes('audio') &&
+                (isWebm
+                  ? f.mimeType.includes('webm')
+                  : f.mimeType.includes('mp4'))
+            )
+            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+
+          const bestFallback = otherAudioFormats[0]
+          if (bestFallback) {
+            itagToTry = bestFallback.itag as number
+            logger(
+              'info',
+              'YouTube',
+              `Switching to itag ${itagToTry} (available: ${otherAudioFormats.map((f) => f.itag).join(', ')})`
+            )
+          }
+        }
+
+        const newUrlData = await this.getTrackUrl(decodedTrack, itagToTry, true)
+
+        if (destroyed || cancelSignal.aborted) return
+
+        if (newUrlData.exception || !newUrlData.url) {
+          throw new Error('No valid URL from getTrackUrl')
+        }
+
+        const oldContentLength =
+          (currentAdditionalData?.contentLength as number | undefined) ||
+          contentLength
+        const newAdditionalData = newUrlData.additionalData as
+          | TrackUrlAdditionalData
+          | undefined
+        const newContentLength = newAdditionalData?.contentLength as
+          | number
+          | undefined
+
+        if (
+          oldContentLength &&
+          newContentLength &&
+          oldContentLength !== newContentLength
+        ) {
+          const ratio = newContentLength / oldContentLength
+          const oldPos = position
+          position = Math.floor(position * ratio)
+          contentLength = newContentLength
+          logger(
+            'debug',
+            'YouTube',
+            `Adjusted position for itag switch (${currentItag} -> ${newUrlData.itag || itagToTry}): ${oldPos} -> ${position} bytes (ratio: ${ratio.toFixed(4)})`
+          )
+        }
+
+        currentUrl = newUrlData.url
+        currentAdditionalData =
+          newUrlData.additionalData as TrackUrlAdditionalData
+        currentItag = newUrlData.itag || itagToTry || currentItag
+        if (newUrlData.formats) availableFormats = newUrlData.formats
+
+        errors = 0
+        logger(
+          'debug',
+          'YouTube',
+          `URL recovered for ${decodedTrack.title} (resume at ${position} bytes, attempt ${refreshes}, itag ${currentItag}, cause: ${causeError?.message})`
+        )
+        fetching = false
+        fetchNext()
+      } catch (error) {
+        logger(
+          'warn',
+          'YouTube',
+          `Recovery failed (attempt ${refreshes}): ${(error as Error).message}`
+        )
+        if (!destroyed && !cancelSignal.aborted) {
+          recoverTimeout = setTimeout(
+            () => recover(causeError),
+            4000 + refreshes * 1000
+          )
+          recoverTimeout.unref?.()
+        }
+      }
+    }
+
+    fetchNext()
+
+    const originalDestroy = stream.destroy.bind(stream)
+    stream.destroy = ((err?: Error) => {
+      cleanup()
+      originalDestroy(err)
+      return stream
+    }) as typeof stream.destroy
+
+    return { stream }
+  }
+  private async _streamChunkedHttp(
+    url: string,
+    contentLength: number,
+    decodedTrack: TrackInfo,
+    cancelSignal: CancelSignal,
+    streamKey: string | symbol,
+    additionalData?: PlaybackData
+  ): Promise<StreamResult> {
+    const fixedUrl = additionalData?.fixedUrl
+    const stream = new PassThrough({
+      highWaterMark: STREAM_BUFFER_SIZE
+    })
+
+    let currentUrl = url
+    let currentProxy = additionalData?.proxy as unknown as
+      | HttpProxyConfig
+      | undefined
+    if (!currentProxy) {
+      currentProxy = this.getProxy() as unknown as HttpProxyConfig
+    }
+    let urlFetchTime = Date.now()
+    let isDestroyed = false
+    let isBackpressured = false
+    let totalBytesReceived = 0
+    const initialSeekMs =
+      typeof additionalData?.startTime === 'number' &&
+      additionalData.startTime > 0
+        ? additionalData.startTime
+        : 0
+    let seekHeader: Buffer | undefined
+    let needsClusterAlignment = false
+    let clusterSearchRemainder = Buffer.alloc(0)
+    let currentItag = additionalData?.itag
+    let currentClient =
+      (additionalData?.client as string | undefined) || undefined
+    let consecutiveClientFailures = 0
+    let parkedForRecovery = false
+    let availableFormats = additionalData?.formats || []
+    const failedItags = new Set<number>()
+    let refreshAttempts = 0
+    let consecutiveResets = 0
+    let cleanChunks = 0
+    let activeResponseStream: Readable | null = null
+
+    let bandwidthEstimate = this.bandwidthEstimate || 128_000
+    const updateBandwidthEstimate = (
+      bytes: number,
+      durationMs: number
+    ): void => {
+      if (bytes <= 0 || durationMs <= 0) return
+      const bits = bytes * 8
+      const throughput = (bits / durationMs) * 1000
+      const alpha = 0.25
+      bandwidthEstimate = Math.max(
+        128_000,
+        alpha * throughput + (1 - alpha) * bandwidthEstimate
+      )
+      this.bandwidthEstimate = bandwidthEstimate
+    }
+
+    const onDrain = () => {
+      isBackpressured = false
+      if (activeResponseStream && !activeResponseStream.destroyed) {
+        if (
+          activeResponseStream instanceof IncomingMessage &&
+          !activeResponseStream.complete
+        )
+          activeResponseStream.setTimeout(RANGE_TIMEOUT_MS)
+        activeResponseStream.resume()
+      }
+    }
+
+    let _wakeUp: (() => void) | null = null
+    const cancelSleep = () => {
+      _wakeUp?.()
+      _wakeUp = null
+    }
+    const sleep = (ms: number): Promise<void> =>
+      new Promise<void>((r) => {
+        const t = setTimeout(() => {
+          _wakeUp = null
+          r()
+        }, ms)
+        t.unref?.()
+        _wakeUp = () => {
+          clearTimeout(t)
+          r()
+        }
+      })
+
+    const cleanup = (err?: Error): void => {
+      if (isDestroyed) return
+      isDestroyed = true
+      cancelSignal.aborted = true
+      cancelSleep()
+      stream.removeListener('drain', onDrain)
+
+      if (activeResponseStream && !activeResponseStream.destroyed) {
+        activeResponseStream.destroy()
+        activeResponseStream = null
+      }
+
+      if (!stream.destroyed) stream.destroy(err)
+      this.activeStreams.delete(streamKey)
+    }
+
+    const waitForDrainOrClose = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const onReady = () => {
+          stream.removeListener('drain', onReady)
+          stream.removeListener('close', onReady)
+          resolve()
+        }
+        stream.once('drain', onReady)
+        stream.once('close', onReady)
+      })
+
+    stream.once('close', () => cleanup())
+    stream.once('error', (err: Error) => cleanup(err))
+
+    stream.on('drain', onDrain)
+
+    let totalContentLength = contentLength
+
+    const refreshUrl = async (reason: string): Promise<string | null> => {
+      if (fixedUrl || isDestroyed || cancelSignal.aborted) return null
+      if (++refreshAttempts > MAX_URL_REFRESH) {
+        logger(
+          'error',
+          'YouTube',
+          `Max URL refresh (${MAX_URL_REFRESH}) reached for ${decodedTrack.title}`
+        )
+        return null
+      }
+
+      logger(
+        'debug',
+        'YouTube',
+        `Refreshing URL for "${decodedTrack.title}" (reason: ${reason}, ${refreshAttempts}/${MAX_URL_REFRESH})`
+      )
+
+      try {
+        let itagToTry: number | null = null
+        if (
+          totalBytesReceived === 0 &&
+          currentItag &&
+          failedItags.has(currentItag) &&
+          availableFormats.length > 0
+        ) {
+          const currentMime =
+            availableFormats.find((f) => f.itag === currentItag)?.mimeType || ''
+          const isWebm = currentMime.includes('webm')
+          const fallback = availableFormats
+            .filter(
+              (f) =>
+                f.itag !== currentItag &&
+                !failedItags.has(f.itag) &&
+                f.mimeType?.includes('audio') &&
+                (isWebm
+                  ? f.mimeType.includes('webm')
+                  : f.mimeType.includes('mp4'))
+            )
+            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+
+          if (fallback) {
+            itagToTry = fallback.itag as number
+            logger(
+              'info',
+              'YouTube',
+              `Switching to itag ${itagToTry} for "${decodedTrack.title}"`
+            )
+          }
+        } else if (totalBytesReceived > 0 && currentItag) {
+          itagToTry = currentItag
+        }
+
+        if (consecutiveClientFailures >= 2 && currentClient) {
+          if (!this.failingClientsByTrack.has(decodedTrack.identifier)) {
+            this.failingClientsByTrack.set(decodedTrack.identifier, new Set())
+          }
+          this.failingClientsByTrack
+            .get(decodedTrack.identifier)
+            ?.add(currentClient)
+          logger(
+            'warn',
+            'YouTube',
+            `Client ${currentClient} failed repeatedly mid-stream for "${decodedTrack.title}". Rotating to next client in playback list...`
+          )
+          consecutiveClientFailures = 0
+        }
+
+        let newUrlData = await this.getTrackUrl(decodedTrack, itagToTry, true)
+        if ((newUrlData.exception || !newUrlData.url) && itagToTry !== null) {
+          newUrlData = await this.getTrackUrl(decodedTrack, null, true)
+        }
+        if (isDestroyed || cancelSignal.aborted) return null
+        if (newUrlData.exception || !newUrlData.url) return null
+
+        const newAd = newUrlData.additionalData as
+          | TrackUrlAdditionalData
+          | undefined
+        const newClient = (newAd?.client as string | undefined) || undefined
+        if (newClient) {
+          currentClient = newClient
+        }
+
+        if (
+          totalBytesReceived > 0 &&
+          newUrlData.itag &&
+          currentItag &&
+          newUrlData.itag !== currentItag
+        ) {
+          logger(
+            'warn',
+            'YouTube',
+            `Client rotation changed format (${currentItag} -> ${newUrlData.itag}) at ${totalBytesReceived} bytes for "${decodedTrack.title}". Parking stream so the player can seek-recover at the exact position on the next client...`
+          )
+          parkedForRecovery = true
+          return null
+        }
+
+        currentUrl = newUrlData.url
+        currentProxy =
+          (newAd?.proxy as unknown as HttpProxyConfig | undefined) ||
+          currentProxy
+        currentItag = newUrlData.itag || currentItag
+        if (newUrlData.formats) availableFormats = newUrlData.formats
+        if (totalBytesReceived === 0 && newAd?.contentLength) {
+          totalContentLength = newAd.contentLength
+        }
+        urlFetchTime = Date.now()
+        consecutiveResets = 0
+        cleanChunks = 0
+
+        logger(
+          'debug',
+          'YouTube',
+          `URL refreshed for "${decodedTrack.title}" (itag ${currentItag}, client: ${currentClient || 'unknown'})`
+        )
+        return currentUrl
+      } catch (err) {
+        logger(
+          'error',
+          'YouTube',
+          `URL refresh failed: ${(err as Error).message}`
+        )
+        return null
+      }
+    }
+
+    let effectiveSeekMs = initialSeekMs
+    if (initialSeekMs > 0) {
+      const seekMime =
+        availableFormats.find((formatEntry) => formatEntry.itag === currentItag)
+          ?.mimeType || ''
+      const seekIsWebm =
+        seekMime.toLowerCase().includes('webm') ||
+        (typeof currentItag === 'number' && YOUTUBE_WEBM_ITAGS.has(currentItag))
+      if (!seekIsWebm) {
+        logger(
+          'warn',
+          'YouTube',
+          `Ignoring startTime seek for non-WebM itag ${currentItag} on "${decodedTrack.title}", playing from start`
+        )
+        effectiveSeekMs = 0
+      }
+    }
+
+    const startStreaming = async (): Promise<void> => {
+      const MIN_TARGET_SECONDS = 2
+      const MAX_TARGET_SECONDS = 12
+      const INITIAL_TARGET_SECONDS = 4
+      let targetSeconds = INITIAL_TARGET_SECONDS
+
+      const ABS_MIN_BYTES = 64 * 1024
+      const ABS_MAX_BYTES = 512 * 1024
+      const HEALTHY_MAX_BYTES = 1024 * 1024
+      const CLEAN_TO_UNLOCK = 3
+
+      const trackBytesPerSecond =
+        contentLength > 0 && decodedTrack.length > 0
+          ? contentLength / (decodedTrack.length / 1000)
+          : 16_000
+
+      let chunkCount = 0
+
+      if (
+        effectiveSeekMs > 0 &&
+        totalContentLength > 0 &&
+        decodedTrack.length > 0
+      ) {
+        try {
+          let headerData: Buffer | null = null
+          let firstClusterIndex = -1
+          for (const windowEnd of WEBM_SEEK_PROBE_WINDOWS) {
+            if (isDestroyed || cancelSignal.aborted) break
+            const headerResult = await http1makeRequest(currentUrl, {
+              method: 'GET',
+              streamOnly: true,
+              proxy: currentProxy,
+              timeout: 15000,
+              signal: additionalData?.signal,
+              headers: {
+                Range: `bytes=0-${windowEnd}`,
+                'Accept-Encoding': 'identity;q=1, *;q=0',
+                'Sec-Fetch-Dest': 'video',
+                'Sec-Fetch-Mode': 'no-cors',
+                'Sec-Fetch-Site': 'same-origin',
+                Referer: currentUrl,
+                Accept: '*/*',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Cache-Control': 'no-cache',
+                Pragma: 'no-cache',
+                Priority: 'i'
+              }
+            })
+            const headerStream = headerResult.stream as
+              | (NodeJS.ReadableStream & { destroy: () => void })
+              | undefined
+            if (
+              headerResult.error ||
+              (headerResult.statusCode !== 206 &&
+                headerResult.statusCode !== 200) ||
+              !headerStream
+            ) {
+              try {
+                headerStream?.destroy()
+              } catch {}
+              if (fixedUrl) {
+                const status = headerResult.statusCode
+                throw status === 403 || status === 404 || status === 410
+                  ? new RejectedPlaybackUrl(`HTTP status ${status}`)
+                  : new Error(`HTTP status ${status}`)
+              }
+              logger(
+                'warn',
+                'YouTube',
+                `WebM header prefetch failed for "${decodedTrack.title}" (status ${headerResult.statusCode}), seeking from start`
+              )
+              break
+            }
+            const headerChunks: Buffer[] = []
+            let headerBytes = 0
+            for await (const headerChunk of headerStream as unknown as AsyncIterable<Buffer>) {
+              if (isDestroyed || cancelSignal.aborted) break
+              headerChunks.push(headerChunk)
+              headerBytes += headerChunk.length
+              if (headerBytes > windowEnd) break
+            }
+            try {
+              headerStream.destroy()
+            } catch {}
+            headerData = Buffer.concat(headerChunks)
+            firstClusterIndex = headerData.indexOf(WEBM_CLUSTER_MAGIC)
+            if (firstClusterIndex > 0) break
+          }
+          if (!isDestroyed && !cancelSignal.aborted) {
+            if (headerData && firstClusterIndex > 0) {
+              const prefix = headerData.subarray(0, firstClusterIndex)
+              if (fixedUrl) seekHeader = prefix
+              else stream.write(prefix)
+              const seekRatio = Math.min(
+                Math.max(effectiveSeekMs / decodedTrack.length, 0),
+                1
+              )
+              totalBytesReceived = Math.min(
+                Math.floor(seekRatio * totalContentLength),
+                totalContentLength - 1
+              )
+              needsClusterAlignment = true
+              logger(
+                'debug',
+                'YouTube',
+                `Prepared WebM seek to ${effectiveSeekMs}ms at target byte ${totalBytesReceived}/${totalContentLength} for "${decodedTrack.title}"`
+              )
+            } else if (fixedUrl) {
+              throw new Error('No WebM cluster available for seek')
+            } else if (headerData) {
+              logger(
+                'warn',
+                'YouTube',
+                `No WebM Cluster found in first ${WEBM_SEEK_PROBE_WINDOWS[WEBM_SEEK_PROBE_WINDOWS.length - 1]} bytes for "${decodedTrack.title}", seeking from start`
+              )
+            }
+          }
+        } catch (error) {
+          if (fixedUrl) throw rejectionFrom(error) ?? error
+          logger(
+            'warn',
+            'YouTube',
+            `WebM header prefetch threw for "${decodedTrack.title}": ${(error as Error).message}, seeking from start`
+          )
+        }
+      }
+
+      while (
+        !isDestroyed &&
+        !cancelSignal.aborted &&
+        !parkedForRecovery &&
+        totalBytesReceived < totalContentLength
+      ) {
+        if (stream.writableLength > STREAM_BUFFER_SIZE) {
+          await Promise.race([waitForDrainOrClose(), sleep(30000)])
+          continue
+        }
+
+        const urlAge = Date.now() - urlFetchTime
+        if (urlAge > URL_MAX_AGE_MS) {
+          const refreshed = await refreshUrl('URL age > 4.5h')
+          if (!refreshed) {
+            if (parkedForRecovery) return
+            cleanup(new Error('Failed to refresh expired URL'))
+            return
+          }
+        }
+
+        const proxyToUse = currentProxy
+        const fetchStartTime = Date.now()
+
+        if (stream.writableLength > STREAM_BUFFER_SIZE * 0.75) {
+          targetSeconds = Math.max(MIN_TARGET_SECONDS, targetSeconds - 2)
+        } else if (
+          stream.writableLength === 0 &&
+          cleanChunks >= CLEAN_TO_UNLOCK
+        ) {
+          targetSeconds = Math.min(MAX_TARGET_SECONDS, targetSeconds + 2)
+        }
+
+        const maxBytes = ABS_MAX_BYTES
+        const bytesPerSecond = bandwidthEstimate / 8
+        let dynamicChunkSize = Math.floor(bytesPerSecond * targetSeconds)
+        dynamicChunkSize = Math.max(
+          ABS_MIN_BYTES,
+          Math.min(dynamicChunkSize, maxBytes)
+        )
+        if (dynamicChunkSize > ABS_MAX_BYTES) {
+          const jitter = 0.95 + Math.random() * 0.1
+          dynamicChunkSize = Math.min(
+            Math.floor(dynamicChunkSize * jitter),
+            maxBytes
+          )
+        }
+
+        const start = totalBytesReceived
+        const end = Math.min(
+          start + dynamicChunkSize - 1,
+          totalContentLength - 1
+        )
+        const rangeHeader = `bytes=${start}-${end}`
+
+        try {
+          const result = await http1makeRequest(currentUrl, {
+            method: 'GET',
+            streamOnly: true,
+            proxy: proxyToUse,
+            timeout: RANGE_TIMEOUT_MS,
+            signal: additionalData?.signal,
+            headers: {
+              Range: rangeHeader,
+              'Accept-Encoding': 'identity;q=1, *;q=0',
+              'Sec-Fetch-Dest': 'video',
+              'Sec-Fetch-Mode': 'no-cors',
+              'Sec-Fetch-Site': 'same-origin',
+              Referer: currentUrl,
+              Accept: '*/*',
+              'Accept-Language': 'en-US,en;q=0.9',
+              'Cache-Control': 'no-cache',
+              Pragma: 'no-cache',
+              Priority: 'i'
+            }
+          })
+
+          if (isDestroyed || cancelSignal.aborted) {
+            const s = result.stream as NodeJS.ReadableStream & {
+              destroyed?: boolean
+              destroy: () => void
+            }
+            if (s && !s.destroyed) {
+              s.destroy()
+            }
+            return
+          }
+
+          this.reportProxyStatus(
+            proxyToUse as unknown as ProxySnapshot,
+            !result.error && result.statusCode === 206,
+            result.statusCode || 0,
+            Date.now() - fetchStartTime
+          )
+
+          if (
+            result.error ||
+            (result.statusCode !== 200 && result.statusCode !== 206)
+          ) {
+            const responseStream = result.stream as Readable | undefined
+            responseStream?.destroy()
+
+            if (fixedUrl) {
+              const status = result.statusCode
+              cleanup(
+                status === 404 || status === 410
+                  ? new RejectedPlaybackUrl('YouTube media URL rejected')
+                  : new Error(
+                      status
+                        ? `HTTP status ${status}`
+                        : 'YouTube HTTP transport failed'
+                    )
+              )
+              return
+            }
+
+            if (result.statusCode === 416) {
+              if (totalBytesReceived >= totalContentLength) {
+                logger(
+                  'debug',
+                  'YouTube',
+                  `HTTP 416 Range Not Satisfiable at ${totalBytesReceived}/${totalContentLength} bytes -- stream completed`
+                )
+                if (!stream.writableEnded) {
+                  stream.emit('finishBuffering')
+                  stream.end()
+                }
+                return
+              }
+              logger(
+                'warn',
+                'YouTube',
+                `HTTP 416 at ${totalBytesReceived}/${totalContentLength} bytes for "${decodedTrack.title}" -- refreshing...`
+              )
+              if (totalBytesReceived === 0 && currentItag) {
+                failedItags.add(currentItag)
+              }
+              const refreshed = await refreshUrl('HTTP 416')
+              if (refreshed) continue
+              if (parkedForRecovery) return
+              cleanup(new Error('HTTP 416: max URL refresh reached'))
+              return
+            }
+
+            if (result.statusCode === 403 || result.statusCode === 404) {
+              consecutiveClientFailures++
+              logger(
+                'warn',
+                'YouTube',
+                `HTTP ${result.statusCode} for "${decodedTrack.title}" (client: ${currentClient || 'unknown'}, failure #${consecutiveClientFailures}) -- refreshing...`
+              )
+              if (totalBytesReceived === 0 && currentItag) {
+                failedItags.add(currentItag)
+              }
+              const refreshed = await refreshUrl(`HTTP ${result.statusCode}`)
+              if (refreshed) continue
+              if (parkedForRecovery) return
+              cleanup(
+                new Error(`HTTP ${result.statusCode}: max URL refresh reached`)
+              )
+              return
+            }
+
+            const retryDelay = Math.min(
+              RECOVER_BASE_DELAY_MS * 2 ** Math.max(0, refreshAttempts - 1),
+              MAX_RETRY_DELAY_MS
+            )
+            logger(
+              'warn',
+              'YouTube',
+              `HTTP ${result.statusCode}, retrying in ${retryDelay}ms...`
+            )
+            cleanChunks = 0
+            await sleep(retryDelay)
+            continue
+          }
+
+          const contentRangeHeader = result.headers?.['content-range']
+          const contentRange = Array.isArray(contentRangeHeader)
+            ? contentRangeHeader[0]
+            : contentRangeHeader == null
+              ? null
+              : String(contentRangeHeader)
+          const rangeMatch =
+            result.statusCode === 206
+              ? /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange ?? '')
+              : null
+          const fullResponse =
+            fixedUrl &&
+            result.statusCode === 200 &&
+            start === 0 &&
+            initialSeekMs === 0
+          const responseStart = fullResponse
+            ? 0
+            : rangeMatch
+              ? Number(rangeMatch[1])
+              : -1
+          const responseEnd = fullResponse
+            ? totalContentLength - 1
+            : rangeMatch
+              ? Number(rangeMatch[2])
+              : -1
+
+          if (
+            !fullResponse &&
+            (result.statusCode !== 206 ||
+              responseStart !== start ||
+              responseEnd < responseStart ||
+              responseEnd > end ||
+              (fixedUrl && Number(rangeMatch?.[3]) !== totalContentLength))
+          ) {
+            const responseStream = result.stream as
+              | (NodeJS.ReadableStream & { destroy?: () => void })
+              | undefined
+            responseStream?.destroy?.()
+            logger(
+              'warn',
+              'YouTube',
+              `Invalid range response for ${rangeHeader}: HTTP ${result.statusCode}, Content-Range ${contentRange ?? 'missing'}. Refreshing URL...`
+            )
+            const refreshed = await refreshUrl('invalid range response')
+            if (refreshed) continue
+            if (parkedForRecovery) return
+            cleanup(new Error('Invalid HTTP range response'))
+            return
+          }
+
+          const responseStream = result.stream as Readable
+
+          activeResponseStream = responseStream
+          let bytesThisChunk = 0
+          let dataStartTime = 0
+
+          await new Promise<void>((resolve, reject) => {
+            if (isDestroyed || cancelSignal.aborted) {
+              if (!responseStream.destroyed) responseStream.destroy()
+              return resolve()
+            }
+
+            const onData = (chunk: Buffer) => {
+              if (isDestroyed || cancelSignal.aborted) {
+                responseStream.destroy()
+                return
+              }
+              lastDataAt = Date.now()
+              armStallTimer()
+              consecutiveClientFailures = 0
+              if (dataStartTime === 0) dataStartTime = Date.now()
+              if (
+                fixedUrl &&
+                bytesThisChunk + chunk.length > responseEnd - responseStart + 1
+              ) {
+                onError(
+                  new Error('YouTube HTTP range exceeded its declared length')
+                )
+                responseStream.destroy()
+                return
+              }
+              bytesThisChunk += chunk.length
+              totalBytesReceived += chunk.length
+
+              let dataToWrite: Buffer | null = chunk
+              if (needsClusterAlignment) {
+                const combined =
+                  clusterSearchRemainder.length > 0
+                    ? Buffer.concat([clusterSearchRemainder, chunk])
+                    : chunk
+                const magicIndex = combined.indexOf(WEBM_CLUSTER_MAGIC)
+                if (magicIndex !== -1) {
+                  needsClusterAlignment = false
+                  if (seekHeader) {
+                    stream.write(seekHeader)
+                    seekHeader = undefined
+                  }
+                  clusterSearchRemainder = Buffer.alloc(0)
+                  dataToWrite = Buffer.from(combined.subarray(magicIndex))
+                } else {
+                  clusterSearchRemainder = Buffer.from(
+                    combined.subarray(Math.max(0, combined.length - 3))
+                  )
+                  dataToWrite = null
+                }
+              }
+
+              if (dataToWrite && dataToWrite.length > 0) {
+                if (!stream.write(dataToWrite)) {
+                  isBackpressured = true
+                  if (
+                    responseStream instanceof IncomingMessage &&
+                    !responseStream.complete
+                  )
+                    responseStream.setTimeout(0)
+                  responseStream.pause()
+                }
+              }
+            }
+
+            const detach = () => {
+              if (stallTimer) {
+                clearTimeout(stallTimer)
+                stallTimer = null
+              }
+              if (progressTimer) {
+                clearInterval(progressTimer)
+                progressTimer = null
+              }
+              responseStream.removeListener('data', onData)
+              responseStream.removeListener('end', onEnd)
+              responseStream.removeListener('error', onError)
+              responseStream.removeListener('close', onClose)
+              activeResponseStream = null
+            }
+
+            let lastDataAt = Date.now()
+            let stallTimer: NodeJS.Timeout | null = null
+            let progressTimer: NodeJS.Timeout | null = null
+            let lastProgressBytes = 0
+            let slowTicks = 0
+
+            const armStallTimer = () => {
+              if (stallTimer) clearTimeout(stallTimer)
+              stallTimer = setTimeout(onStall, CHUNK_STALL_TIMEOUT_MS)
+              stallTimer.unref?.()
+            }
+
+            const failStalled = (reason: string) => {
+              if (isDestroyed || cancelSignal.aborted) return
+              logger('warn', 'YouTube', reason)
+              detach()
+              responseStream.destroy()
+              const err = new Error(
+                'YouTube HTTP chunk stalled'
+              ) as Error & { code?: string }
+              err.code = 'ECONNRESET'
+              reject(err)
+            }
+
+            const onStall = () => {
+              if (isBackpressured) {
+                armStallTimer()
+                return
+              }
+              failStalled(
+                `HTTP chunk stalled for ${CHUNK_STALL_TIMEOUT_MS}ms at ${totalBytesReceived} bytes. Reconnecting...`
+              )
+            }
+
+            const checkProgress = () => {
+              if (isDestroyed || cancelSignal.aborted) return
+              if (isBackpressured || bytesThisChunk === 0) {
+                lastProgressBytes = totalBytesReceived
+                slowTicks = 0
+                return
+              }
+              const delta = totalBytesReceived - lastProgressBytes
+              lastProgressBytes = totalBytesReceived
+              if (delta >= CHUNK_MIN_PROGRESS_BYTES) {
+                slowTicks = 0
+                return
+              }
+              slowTicks++
+              if (slowTicks >= CHUNK_SLOW_TICKS_MAX) {
+                failStalled(
+                  `HTTP chunk trickling at ${totalBytesReceived} bytes (progress too slow). Reconnecting...`
+                )
+              }
+            }
+
+            const onEnd = () => {
+              detach()
+              if (
+                fixedUrl &&
+                bytesThisChunk !== responseEnd - responseStart + 1
+              )
+                reject(new Error('Incomplete YouTube HTTP range'))
+              else if (bytesThisChunk === 0 && totalBytesReceived < totalContentLength) {
+                const err = new Error(
+                  'YouTube HTTP range returned no bytes'
+                ) as Error & { code?: string }
+                err.code = 'ECONNRESET'
+                reject(err)
+              } else resolve()
+            }
+
+            const onError = (err: Error) => {
+              detach()
+              if (isDestroyed || cancelSignal.aborted) resolve()
+              else reject(err)
+            }
+
+            const onClose = () => {
+              const err = new Error(
+                'YouTube HTTP response closed before completion'
+              ) as Error & { code?: string }
+              err.code = 'ECONNRESET'
+              onError(err)
+            }
+            responseStream.once('close', onClose)
+            responseStream.once('end', onEnd)
+            responseStream.once('error', onError)
+            armStallTimer()
+            progressTimer = setInterval(checkProgress, CHUNK_PROGRESS_CHECK_MS)
+            progressTimer.unref?.()
+            responseStream.on('data', onData)
+          })
+
+          if (!responseStream.destroyed) {
+            responseStream.destroy()
+          }
+
+          const transferDuration = dataStartTime
+            ? Date.now() - dataStartTime
+            : Date.now() - fetchStartTime
+          updateBandwidthEstimate(bytesThisChunk, transferDuration)
+
+          chunkCount++
+          cleanChunks++
+          if (chunkCount <= 2) {
+            targetSeconds = MIN_TARGET_SECONDS
+          } else if (chunkCount <= 5) {
+            targetSeconds = INITIAL_TARGET_SECONDS
+          } else {
+            const estimatedSecondsInChunk = bytesThisChunk / trackBytesPerSecond
+            if (estimatedSecondsInChunk >= targetSeconds * 0.8) {
+              targetSeconds = Math.min(targetSeconds + 2, MAX_TARGET_SECONDS)
+            } else {
+              targetSeconds = Math.max(targetSeconds - 2, MIN_TARGET_SECONDS)
+            }
+          }
+
+          logger(
+            'debug',
+            'YouTube',
+            `Chunk #${chunkCount}: ${bytesThisChunk}B in ${Date.now() - fetchStartTime}ms (total ${totalBytesReceived}/${totalContentLength}, buffered=${stream.writableLength}B, target=${targetSeconds}s)`
+          )
+
+          if (totalBytesReceived >= totalContentLength) {
+            if (!stream.writableEnded) {
+              stream.emit('finishBuffering')
+              stream.end()
+            }
+            return
+          }
+
+          consecutiveResets = 0
+          isBackpressured = false
+        } catch (err) {
+          if (isDestroyed || cancelSignal.aborted) return
+          const error = err as Error & { code?: string }
+          if (
+            error.code === 'ECONNRESET' ||
+            error.code === 'ERR_STREAM_DESTROYED'
+          ) {
+            bandwidthEstimate = Math.max(128_000, bandwidthEstimate * 0.7)
+            cleanChunks = 0
+
+            if (isBackpressured) {
+              consecutiveResets = 0
+              isBackpressured = false
+              logger(
+                'debug',
+                'YouTube',
+                `Buffer-drain recovery at ${totalBytesReceived} bytes (consecutive resets cleared).`
+              )
+              if (stream.writableNeedDrain) {
+                await waitForDrainOrClose()
+              }
+              continue
+            }
+
+            if (fixedUrl && consecutiveResets >= 2) {
+              cleanup(error)
+              return
+            }
+
+            logger(
+              'warn',
+              'YouTube',
+              `Connection reset at ${totalBytesReceived} bytes.`
+            )
+
+            const retryDelay = Math.min(250 * 2 ** consecutiveResets, 1000)
+            consecutiveResets++
+            logger(
+              'warn',
+              'YouTube',
+              `Retrying same URL in ${retryDelay}ms (consecutive reset ${consecutiveResets})...`
+            )
+            await sleep(retryDelay)
+
+            if (consecutiveResets >= 3) {
+              logger(
+                'warn',
+                'YouTube',
+                `Same URL failed ${consecutiveResets} times, refreshing...`
+              )
+              consecutiveResets = 0
+              const refreshed = await refreshUrl(
+                'multiple ECONNRESET on same URL'
+              )
+              if (refreshed) continue
+              if (parkedForRecovery) return
+              cleanup(new Error('ECONNRESET: max URL refresh reached'))
+              return
+            } else {
+              continue
+            }
+          }
+
+          if (fixedUrl) {
+            cleanup(error)
+            return
+          }
+
+          if (
+            error.message?.includes('403') ||
+            error.message?.includes('404')
+          ) {
+            consecutiveClientFailures++
+            if (totalBytesReceived === 0 && currentItag) {
+              failedItags.add(currentItag)
+            }
+            const refreshed = await refreshUrl('mid-stream 403/404')
+            if (refreshed) continue
+            if (parkedForRecovery) return
+            cleanup(new Error('mid-stream 403/404: max URL refresh reached'))
+            return
+          }
+
+          const retryDelay = Math.min(
+            RECOVER_BASE_DELAY_MS * 2 ** Math.max(0, refreshAttempts - 1),
+            MAX_RETRY_DELAY_MS
+          )
+          logger(
+            'warn',
+            'YouTube',
+            `Stream error for "${decodedTrack.title}": ${error.message}. Retrying in ${retryDelay}ms...`
+          )
+          cleanChunks = 0
+          await sleep(retryDelay)
+        }
+      }
+    }
+
+    startStreaming().catch((err: Error) => {
+      logger('error', 'YouTube', `Fatal streaming error: ${err.message}`)
+      cleanup(err)
+    })
+
+    return { stream }
+  }
+  async getChapters(trackInfo: TrackInfo): Promise<unknown[]> {
+    const webClient = this.clients.Web
+    if (!webClient) {
+      logger(
+        'warn',
+        'YouTube',
+        'Web client not available for fetching chapters.'
+      )
+      return []
+    }
+
+    try {
+      return (await webClient.getChapters?.(trackInfo, this.ytContext)) ?? []
+    } catch (e) {
+      logger(
+        'error',
+        'YouTube',
+        `Failed to fetch chapters: ${(e as Error).message}`
+      )
+      return []
+    }
+  }
+  async handleLiveChat(socket: unknown, id: string): Promise<unknown> {
+    return this.liveChat.handleConnection(socket as YouTubeLiveChatSocket, id)
+  }
+
+  async executeVariant(
+    variant: SourceTestVariant,
+    track: TrackInfo,
+    streamSpec?: SourceTestStreamSpec
+  ): Promise<SourceTestVariantResult> {
+    const client = this.clients[variant.id]
+    if (!client) {
+      return {
+        variant: variant.id,
+        resolved: false,
+        error: new Error(
+          `Variant client "${variant.id}" is not available on YouTube source`
+        )
+      }
+    }
+
+    const oauthRejection = this.rejectOAuthClientWithoutToken(variant.id)
+    if (oauthRejection) {
+      return {
+        variant: variant.id,
+        resolved: false,
+        skipped: true,
+        skipReason: oauthRejection
+      }
+    }
+
+    try {
+      const urlData = await client.getTrackUrl(
+        track,
+        this.ytContext,
+        this.cipherManager,
+        null,
+        null
+      )
+
+      if (!urlData || urlData.exception) {
+        return {
+          variant: variant.id,
+          resolved: false,
+          error:
+            urlData?.exception?.message || 'Client returned no track URL data'
+        }
+      }
+
+      const hasUrl = Boolean(urlData.url)
+      const hasSabr = Boolean(
+        urlData.additionalData?.sabr || urlData.protocol === 'sabr'
+      )
+
+      if (!hasUrl && !hasSabr) {
+        return {
+          variant: variant.id,
+          resolved: false,
+          error: 'Client produced neither a direct URL nor SABR stream data'
+        }
+      }
+
+      let container = 'unknown'
+      let codec = 'unknown'
+      const formatStr =
+        typeof urlData.format === 'string' ? urlData.format.toLowerCase() : ''
+
+      if (
+        formatStr.includes('webm') ||
+        (urlData.itag && [249, 250, 251].includes(urlData.itag))
+      ) {
+        container = 'webm'
+        codec = 'opus'
+      } else if (
+        formatStr.includes('mp4') ||
+        formatStr.includes('m4a') ||
+        (urlData.itag && [139, 140, 18].includes(urlData.itag))
+      ) {
+        container = 'mp4'
+        codec = 'aac'
+      } else if (hasSabr) {
+        container = 'webm'
+        codec = 'opus'
+      }
+
+      if (!streamSpec?.required) {
+        return {
+          variant: variant.id,
+          resolved: true,
+          track: urlData.newTrack?.info || track,
+          container,
+          codec
+        }
+      }
+
+      if (hasSabr) {
+        return {
+          variant: variant.id,
+          resolved: true,
+          skipped: true,
+          skipReason: 'SABR streaming skipped for now',
+          track: urlData.newTrack?.info || track,
+          container: 'webm',
+          codec: 'opus'
+        }
+      }
+
+      const clientUa =
+        client.getClient?.(this.ytContext)?.client?.userAgent ||
+        (typeof client.userAgent === 'string' ? client.userAgent : undefined)
+      const userAgent =
+        typeof clientUa === 'string'
+          ? clientUa
+          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+
+      const res = await fetch(urlData.url, {
+        headers: {
+          'User-Agent': userAgent
+        }
+      })
+
+      const headersRecord: Record<string, string> = {}
+      res.headers.forEach((val, key) => {
+        headersRecord[key.toLowerCase()] = val
+      })
+
+      if (res.status !== 200 && res.status !== 206) {
+        const text = await res.text()
+        return {
+          variant: variant.id,
+          resolved: true,
+          track: urlData.newTrack?.info || track,
+          httpStatus: res.status,
+          headers: headersRecord,
+          error: `HTTP ${res.status}: ${text.slice(0, 300)}`
+        }
+      }
+
+      const cl = headersRecord['content-length']
+      const cr = headersRecord['content-range']
+      const contentLength = cl ? Number.parseInt(cl, 10) : undefined
+
+      return {
+        variant: variant.id,
+        resolved: true,
+        track: urlData.newTrack?.info || track,
+        stream: res.body
+          ? Readable.fromWeb(
+              res.body as import('node:stream/web').ReadableStream<Uint8Array>
+            )
+          : undefined,
+        httpStatus: res.status,
+        headers: headersRecord,
+        contentLength: Number.isFinite(contentLength)
+          ? contentLength
+          : undefined,
+        contentRange: cr,
+        container,
+        codec
+      }
+    } catch (err) {
+      return {
+        variant: variant.id,
+        resolved: false,
+        error: err instanceof Error ? err : String(err)
+      }
+    }
+  }
+}

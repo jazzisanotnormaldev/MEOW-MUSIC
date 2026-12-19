@@ -1,0 +1,397 @@
+
+import { randomBytes } from 'node:crypto'
+import { Readable } from 'node:stream'
+import type { VoiceAudioStream } from '@performanc/voice'
+import type { PlayerTrack } from '../../typings/playback/player.types.ts'
+import type {
+  AudioMixerConfig,
+  MixLayer
+} from '../../typings/playback/processing.types.ts'
+import { RingBuffer } from '../structs/RingBuffer.ts'
+
+interface ExtendedVoiceStream extends VoiceAudioStream {
+  pause(): this
+  resume(): this
+  destroyed: boolean
+}
+
+interface AudioMixerLayerListeners {
+  data: (chunk: Buffer) => void
+  end: () => void
+  close: () => void
+  error: (error: Error) => void
+}
+
+const LAYER_BUFFER_SIZE = 1024 * 1024
+const EMPTY_BUFFER = Buffer.alloc(0)
+const FRAME_SIZE = 3840
+const SILENCE_FRAME = Buffer.alloc(FRAME_SIZE)
+
+export class AudioMixer extends Readable {
+  public mixLayers: Map<string, MixLayer>
+  private maxLayers: number
+  private defaultVolume: number
+  public autoCleanup: boolean
+  public enabled: boolean
+  private readonly layerListeners: Map<string, AudioMixerLayerListeners>
+  private protectedPlaybackFrames = 0
+  private protectedClockActive = false
+
+  constructor(config: AudioMixerConfig = {}) {
+    super({ highWaterMark: FRAME_SIZE * 4 })
+
+    this.mixLayers = new Map()
+    this.maxLayers = config.maxLayersMix || 5
+    this.defaultVolume = config.defaultVolume || 0.8
+    this.autoCleanup = config.autoCleanup !== false
+    this.enabled = config.enabled !== false
+    this.layerListeners = new Map()
+  }
+
+  override _read(_size: number): void {
+    const targetSize = FRAME_SIZE
+
+    if (this.mixLayers.size === 0 || !this.enabled) {
+      this.push(SILENCE_FRAME)
+      return
+    }
+
+    const chunks = this.readLayerChunks(targetSize)
+
+    if (chunks.size === 0) {
+      this.push(SILENCE_FRAME)
+      return
+    }
+
+    const mixedBuffer = this.mixBuffers(SILENCE_FRAME, chunks)
+
+    this.push(mixedBuffer)
+  }
+
+  private _asInt16Array(buffer: Buffer): Int16Array {
+    if (buffer.byteOffset % 2 === 0 && buffer.length % 2 === 0) {
+      return new Int16Array(buffer.buffer, buffer.byteOffset, buffer.length / 2)
+    }
+
+    const alignedBuffer = Buffer.from(
+      buffer.subarray(0, buffer.length - (buffer.length % 2))
+    )
+    return new Int16Array(
+      alignedBuffer.buffer,
+      alignedBuffer.byteOffset,
+      alignedBuffer.length / 2
+    )
+  }
+
+  public mixBuffers(
+    mainPCM: Buffer,
+    layersPCM: Map<string, { buffer: Buffer; volume: number }>
+  ): Buffer {
+    if (layersPCM.size === 0 || !this.enabled) return mainPCM
+
+    const outputBuffer = Buffer.allocUnsafe(mainPCM.length)
+    const mainView = this._asInt16Array(mainPCM)
+    const outputView = this._asInt16Array(outputBuffer)
+
+    const activeLayerViews: Array<{ view: Int16Array; volume: number }> = []
+    for (const layer of layersPCM.values()) {
+      activeLayerViews.push({
+        view: this._asInt16Array(layer.buffer),
+        volume: layer.volume
+      })
+    }
+
+    const mainLen = mainView.length
+    const numLayers = activeLayerViews.length
+
+    for (let i = 0; i < mainLen; i++) {
+      let sample = mainView[i] ?? 0
+      for (let j = 0; j < numLayers; j++) {
+        const layer = activeLayerViews[j]
+        if (!layer) continue
+        if (i < layer.view.length) {
+          sample += ((layer.view[i] ?? 0) * layer.volume) | 0
+        }
+      }
+
+      outputView[i] = sample < -32768 ? -32768 : Math.min(sample, 32767)
+    }
+
+    return outputBuffer
+  }
+
+  public addLayer(
+    stream: VoiceAudioStream,
+    track: PlayerTrack,
+    volume: number | null = null
+  ): string {
+    if (this.mixLayers.size >= this.maxLayers) {
+      throw new Error(`Maximum mix layers (${this.maxLayers}) reached`)
+    }
+
+    const id = randomBytes(8).toString('hex')
+    const actualVolume = volume !== null ? volume : this.defaultVolume
+
+    const layer: MixLayer = {
+      id,
+      stream,
+      track,
+      volume: Math.max(0, Math.min(1, actualVolume)),
+      position: 0,
+      startTime: Date.now(),
+      active: true,
+      finishedFeeding: false,
+      ringBuffer: new RingBuffer(LAYER_BUFFER_SIZE),
+      receivedBytes: 0,
+      pending: EMPTY_BUFFER,
+      paused: false
+    }
+    if (this.protectedClockActive)
+      layer.protectedStartFrame = this.protectedPlaybackFrames
+
+    this.mixLayers.set(id, layer)
+
+    const onData = (chunk: Buffer): void => {
+      if (!layer.active) return
+
+      if (layer.ringBuffer.length > LAYER_BUFFER_SIZE * 0.8) {
+        layer.paused = true
+        ;(stream as ExtendedVoiceStream).pause()
+      }
+
+      let data = chunk
+      if (layer.pending.length > 0) {
+        const merged = Buffer.allocUnsafe(layer.pending.length + chunk.length)
+        layer.pending.copy(merged, 0)
+        chunk.copy(merged, layer.pending.length)
+        data = merged
+        layer.pending = EMPTY_BUFFER
+      }
+
+      const remainder = data.length % 4
+      if (remainder > 0) {
+        layer.pending = Buffer.from(data.subarray(data.length - remainder))
+        data = data.subarray(0, data.length - remainder)
+      }
+
+      if (data.length > 0) {
+        layer.receivedBytes += data.length
+        layer.ringBuffer.write(data)
+      }
+    }
+
+    const onEnd = (): void => {
+      layer.finishedFeeding = true
+    }
+
+    const onClose = (): void => {
+      layer.finishedFeeding = true
+    }
+
+    const onError = (error: Error): void => {
+      this.emit('mixError', { id, error })
+      this.removeLayer(id, 'ERROR')
+    }
+
+    this.layerListeners.set(id, {
+      data: onData,
+      end: onEnd,
+      close: onClose,
+      error: onError
+    })
+
+    stream.on('data', onData)
+    stream.once('end', onEnd)
+    stream.once('close', onClose)
+    stream.once('error', onError)
+
+    this.emit('mixStarted', { id, track, volume: layer.volume })
+
+    return id
+  }
+
+  public readLayerChunks(
+    chunkSize: number
+  ): Map<string, { buffer: Buffer; volume: number }> {
+    const layerChunks = new Map<string, { buffer: Buffer; volume: number }>()
+    const safeSize = chunkSize - (chunkSize % 4)
+
+    for (const [id, layer] of this.mixLayers.entries()) {
+      if (!layer.active) continue
+
+      if (layer.ringBuffer.length < safeSize) {
+        if (layer.finishedFeeding && layer.ringBuffer.length === 0) {
+          if (this.autoCleanup) this.removeLayer(id, 'FINISHED')
+        }
+        continue
+      }
+
+      const chunk = layer.ringBuffer.read(safeSize)
+      if (!chunk) continue
+
+      layerChunks.set(id, { buffer: chunk, volume: layer.volume })
+      layer.position += chunk.length
+
+      if (layer.paused && layer.ringBuffer.length < LAYER_BUFFER_SIZE * 0.5) {
+        layer.paused = false
+        ;(layer.stream as ExtendedVoiceStream).resume()
+      }
+    }
+
+    return layerChunks
+  }
+
+  public readLayerChunksAligned(
+    frames: number
+  ): Map<string, { buffer: Buffer; volume: number }> {
+    if (!Number.isInteger(frames) || frames < 0)
+      throw new RangeError('Aligned mixer frame count must be nonnegative')
+    const result = new Map<string, { buffer: Buffer; volume: number }>()
+    const bytesPerFrame = 4
+    const startFrame = this.protectedPlaybackFrames
+    this.protectedClockActive = true
+
+    for (const [id, layer] of this.mixLayers) {
+      if (!layer.active) continue
+      if (
+        layer.protectedStartFrame === undefined &&
+        layer.ringBuffer.length > 0
+      ) {
+        layer.protectedStartFrame = startFrame
+      }
+      if (
+        layer.protectedStartFrame === null ||
+        layer.protectedStartFrame === undefined
+      ) {
+        if (
+          layer.finishedFeeding &&
+          layer.ringBuffer.length === 0 &&
+          this.autoCleanup
+        )
+          this.removeLayer(id, 'FINISHED')
+        continue
+      }
+
+      let sourceOffset = layer.protectedSourceFrameOffset ?? 0
+      const targetOffset = Math.max(0, startFrame - layer.protectedStartFrame)
+      let skipFrames = Math.max(0, targetOffset - sourceOffset)
+      const skipBytes = Math.min(
+        layer.ringBuffer.length - (layer.ringBuffer.length % bytesPerFrame),
+        skipFrames * bytesPerFrame
+      )
+      if (skipBytes > 0) {
+        layer.ringBuffer.read(skipBytes)
+        layer.position += skipBytes
+        sourceOffset += skipBytes / bytesPerFrame
+        skipFrames -= skipBytes / bytesPerFrame
+      }
+
+      const leadingSilenceFrames = Math.max(
+        0,
+        Math.min(frames, layer.protectedStartFrame - startFrame)
+      )
+      const output = Buffer.alloc(frames * bytesPerFrame)
+      const wantedFrames = frames - leadingSilenceFrames
+      const availableBytes =
+        layer.ringBuffer.length - (layer.ringBuffer.length % bytesPerFrame)
+      const readBytes = Math.min(wantedFrames * bytesPerFrame, availableBytes)
+      if (readBytes > 0) {
+        const chunk = layer.ringBuffer.read(readBytes)
+        if (chunk) {
+          chunk.copy(output, leadingSilenceFrames * bytesPerFrame)
+          layer.position += chunk.length
+          sourceOffset += chunk.length / bytesPerFrame
+        }
+      }
+
+      layer.protectedSourceFrameOffset = Math.max(
+        sourceOffset,
+        Math.max(0, startFrame + frames - layer.protectedStartFrame)
+      )
+      result.set(id, { buffer: output, volume: layer.volume })
+
+      if (layer.paused && layer.ringBuffer.length < LAYER_BUFFER_SIZE * 0.5) {
+        layer.paused = false
+        ;(layer.stream as ExtendedVoiceStream).resume()
+      }
+      if (
+        layer.finishedFeeding &&
+        layer.ringBuffer.length === 0 &&
+        this.autoCleanup
+      )
+        this.removeLayer(id, 'FINISHED')
+    }
+
+    this.protectedPlaybackFrames += frames
+    return result
+  }
+
+  public hasActiveLayers(): boolean {
+    return this.mixLayers.size > 0
+  }
+
+  public removeLayer(id: string, reason: string = 'REMOVED'): boolean {
+    const layer = this.mixLayers.get(id)
+    if (!layer) return false
+
+    layer.active = false
+    const listeners = this.layerListeners.get(id)
+    if (listeners) {
+      layer.stream.off('data', listeners.data)
+      layer.stream.off('end', listeners.end)
+      layer.stream.off('close', listeners.close)
+      layer.stream.off('error', listeners.error)
+      this.layerListeners.delete(id)
+    }
+
+    if (layer.stream && !(layer.stream as ExtendedVoiceStream).destroyed) {
+      layer.stream.destroy()
+    }
+    layer.ringBuffer.dispose()
+    this.mixLayers.delete(id)
+    this.emit('mixEnded', { id, reason, track: layer.track })
+    return true
+  }
+
+  public updateLayerVolume(id: string, volume: number): boolean {
+    const layer = this.mixLayers.get(id)
+    if (!layer) return false
+    layer.volume = Math.max(0, Math.min(1, volume))
+    return true
+  }
+
+  public getLayer(id: string) {
+    const layer = this.mixLayers.get(id)
+    if (!layer) return null
+    return {
+      id: layer.id,
+      track: layer.track,
+      volume: layer.volume,
+      position: layer.position,
+      startTime: layer.startTime
+    }
+  }
+
+  public getLayers() {
+    return Array.from(this.mixLayers.values()).map((layer) => ({
+      id: layer.id,
+      track: layer.track,
+      volume: layer.volume,
+      position: layer.position,
+      startTime: layer.startTime
+    }))
+  }
+
+  public clearLayers(reason: string = 'CLEARED'): number {
+    const ids = Array.from(this.mixLayers.keys())
+    for (const id of ids) this.removeLayer(id, reason)
+    return ids.length
+  }
+
+  public override destroy(): this {
+    this.clearLayers('DESTROYED')
+    this.removeAllListeners()
+    super.destroy()
+    return this
+  }
+}

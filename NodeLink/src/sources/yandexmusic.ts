@@ -1,0 +1,1338 @@
+import crypto from 'node:crypto'
+import { PassThrough, type Readable } from 'node:stream'
+import type { YandexMusicSourceConfig } from '../typings/config/config.types.ts'
+import type {
+  PlaylistData,
+  SourceInstance,
+  SourceResult,
+  TrackData,
+  TrackInfo,
+  TrackStreamResult,
+  TrackUrlResult,
+  WorkerNodeLink
+} from '../typings/sources/source.types.ts'
+import type { SourceTestCase } from '../typings/sources/test.types.ts'
+import type {
+  YandexMusicAlbumNode,
+  YandexMusicArtistNode,
+  YandexMusicDownloadInfo,
+  YandexMusicPlaylistNode,
+  YandexMusicSearchResponse,
+  YandexMusicSimilarTracksResponse,
+  YandexMusicTrackNode
+} from '../typings/sources/yandexmusic.types.ts'
+import {
+  encodeTrack,
+  getBestMatch,
+  http1makeRequest,
+  logger
+} from '../utils.ts'
+
+const API_BASE = 'https://api.music.yandex.net'
+
+const USER_AGENT = 'Yandex-Music-API'
+
+const CLIENT_HEADER = 'YandexMusicAndroid/24023621'
+
+const URL_PATTERN =
+  /^(?:https?:\/\/)?music\.yandex\.(?<domain>ru|com|kz|by)\/(?<type1>artist|album|track)\/(?<id1>\d+)(?:\/(?<type2>track)\/(?<id2>\d+))?\/?(?:[?#].*)?$/i
+
+const URL_PLAYLIST_PATTERN =
+  /^(?:https?:\/\/)?music\.yandex\.(?<domain>ru|com|kz|by)\/users\/(?<user>[0-9A-Za-z@.-]+)\/playlists\/(?<id>\d+)\/?(?:[?#].*)?$/i
+
+const URL_PLAYLIST_UUID_PATTERN =
+  /^(?:https?:\/\/)?music\.yandex\.(?<domain>ru|com|kz|by)\/playlists\/(?<uuid>[0-9A-Za-z.-]+)\/?(?:[?#].*)?$/i
+
+const ARTIST_MAX_PAGE_ITEMS = 10
+const PLAYLIST_MAX_PAGE_ITEMS = 100
+const ALBUM_MAX_PAGE_ITEMS = 50
+
+export default class YandexMusicSource implements SourceInstance {
+  public static readonly _TESTS: SourceTestCase[] = [
+    {
+      id: 'yandexmusic.track.resolve',
+      name: 'Yandex Music Track URL resolution',
+      input: {
+        type: 'resolve',
+        value: 'https://music.yandex.com/track/16201639'
+      },
+      expect: {
+        result: { type: 'track' },
+        metadata: {
+          title: { op: 'matches', value: 'Get Lucky' },
+          author: { op: 'matches', value: 'Daft Punk' },
+          sourceName: { op: 'equals', value: 'yandexmusic' }
+        }
+      }
+    },
+    {
+      id: 'yandexmusic.album.resolve',
+      name: 'Yandex Music Album URL resolution',
+      input: {
+        type: 'resolve',
+        value: 'https://music.yandex.com/album/1767585'
+      },
+      expect: {
+        result: { type: 'playlist' },
+        collection: { minItems: 10 },
+        metadata: {
+          author: { op: 'matches', value: 'Daft Punk' }
+        }
+      }
+    },
+    {
+      id: 'yandexmusic.playlist.resolve',
+      name: 'Yandex Music Playlist URL resolution',
+      input: {
+        type: 'resolve',
+        value: 'https://music.yandex.com/users/yamusic-top/playlists/1000'
+      },
+      expect: {
+        result: { type: 'playlist' },
+        collection: { minItems: 20 }
+      }
+    },
+    {
+      id: 'yandexmusic.search.ymsearch',
+      name: 'Yandex Music Search query (ymsearch:)',
+      input: {
+        type: 'search',
+        searchType: 'ymsearch',
+        value: 'Daft Punk Get Lucky'
+      },
+      expect: {
+        result: { type: 'search' },
+        collection: { minItems: 1 },
+        metadata: {
+          title: { op: 'matches', value: 'Get Lucky' },
+          sourceName: { op: 'equals', value: 'yandexmusic' }
+        }
+      }
+    }
+  ]
+
+  private readonly nodelink: WorkerNodeLink
+
+  private readonly config: YandexMusicSourceConfig
+
+  public readonly searchTerms = ['ymsearch']
+
+  public readonly recommendationTerm = ['ymrec']
+
+  public readonly patterns = [
+    URL_PATTERN,
+    URL_PLAYLIST_PATTERN,
+    URL_PLAYLIST_UUID_PATTERN
+  ]
+
+  public readonly priority = 85
+
+  private accessToken: string | null = null
+
+  private hasToken = false
+
+  private readonly artistLoadLimit: number
+
+  private readonly albumLoadLimit: number
+
+  private readonly playlistLoadLimit: number
+
+  private readonly allowUnavailable: boolean
+
+  private readonly mirrorOnFailure = true
+
+  private readonly allowExplicit: boolean
+
+  constructor(nodelink: WorkerNodeLink) {
+    this.nodelink = nodelink
+    this.config = (nodelink.options.sources?.yandexmusic || {
+      enabled: false,
+      accessToken: '',
+      artistLoadLimit: 1,
+      albumLoadLimit: 1,
+      playlistLoadLimit: 1,
+      allowUnavailable: false,
+      allowExplicit: true
+    }) as YandexMusicSourceConfig
+
+    this.artistLoadLimit = this.config.artistLoadLimit ?? 1
+    this.albumLoadLimit = this.config.albumLoadLimit ?? 1
+    this.playlistLoadLimit = this.config.playlistLoadLimit ?? 1
+    this.allowUnavailable = this.config.allowUnavailable ?? false
+    this.allowExplicit = this.config.allowExplicit ?? true
+    this.streamCapabilities = {
+      protocols: ['https'],
+      formats: ['mp3', 'flac'],
+      codecs: ['mpeg', 'flac']
+    }
+  }
+
+  public readonly streamCapabilities: import('../typings/sources/source.types.ts').SourceStreamCapabilities
+
+  public async setup(): Promise<boolean> {
+    const cm = this.nodelink.credentialManager
+    const cachedToken = cm?.get<string>('yandexmusic_access_token')
+    this.accessToken = this.config.accessToken || cachedToken || null
+
+    if (!this.accessToken) {
+      logger(
+        'warn',
+        'YandexMusic',
+        'Missing access token. API resolution disabled; falling back to Song.link.'
+      )
+      this.hasToken = false
+      return true
+    }
+
+    if (
+      cm &&
+      this.config.accessToken &&
+      this.config.accessToken !== cachedToken
+    ) {
+      cm.set('yandexmusic_access_token', this.accessToken, 24 * 60 * 60 * 1000)
+    }
+
+    this.hasToken = true
+    logger(
+      'info',
+      'YandexMusic',
+      'Yandex Music source primed with access token.'
+    )
+    return true
+  }
+
+  public async search(
+    query: string,
+    sourceTerm?: string,
+    searchType = 'track'
+  ): Promise<SourceResult> {
+    if (sourceTerm && this.recommendationTerm.includes(sourceTerm)) {
+      return this.getRecommendations(query)
+    }
+
+    if (!this.hasToken) {
+      return {
+        loadType: 'error',
+        exception: {
+          message: 'Yandex Music access token is required for search.',
+          severity: 'common'
+        }
+      }
+    }
+
+    try {
+      const data = await this._apiRequest<{
+        result?: YandexMusicSearchResponse
+      }>('/search', {
+        text: query,
+        type: 'all',
+        page: '0'
+      })
+
+      if (!data) return { loadType: 'empty', data: {} }
+
+      const searchResult =
+        data.result || (data as unknown as YandexMusicSearchResponse)
+      const limit = (this.nodelink.options.search.maxResults as number) || 10
+
+      if (searchType === 'album') {
+        const albums = (searchResult.albums?.results || [])
+          .filter((item) => this.allowUnavailable || item.available)
+          .slice(0, limit)
+          .map((item) => this._buildAlbumSearchResult(item))
+        return albums.length
+          ? { loadType: 'search', data: albums }
+          : { loadType: 'empty', data: {} }
+      }
+
+      if (searchType === 'artist') {
+        const artists = (searchResult.artists?.results || [])
+          .filter((item) => this.allowUnavailable || item.available)
+          .slice(0, limit)
+          .map((item) => this._buildArtistSearchResult(item))
+        return artists.length
+          ? { loadType: 'search', data: artists }
+          : { loadType: 'empty', data: {} }
+      }
+
+      if (searchType === 'playlist') {
+        const playlists = (searchResult.playlists?.results || [])
+          .filter(
+            (item) =>
+              this.allowUnavailable || (item.available as unknown as boolean)
+          )
+          .slice(0, limit)
+          .map((item) => this._buildPlaylistSearchResult(item))
+        return playlists.length
+          ? { loadType: 'search', data: playlists }
+          : { loadType: 'empty', data: {} }
+      }
+
+      const tracks = this._parseTracks(
+        searchResult.tracks?.results || [],
+        'com'
+      ).slice(0, limit)
+      return tracks.length
+        ? { loadType: 'search', data: tracks }
+        : { loadType: 'empty', data: {} }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger('error', 'YandexMusic', `Search failed: ${message}`)
+      return { loadType: 'error', exception: { message, severity: 'fault' } }
+    }
+  }
+
+  public async resolve(url: string): Promise<SourceResult> {
+    const parts = url.split(/[?#]/)
+    const cleanUrl = parts[0]
+    if (!cleanUrl) return { loadType: 'empty', data: {} }
+
+    if (!this.hasToken) {
+      const fallback = await this._resolveWithSongLink(cleanUrl, 'track', '')
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    try {
+      let match = cleanUrl.match(URL_PATTERN)
+      if (match?.groups) {
+        const domain = match.groups.domain
+        const type1 = match.groups.type1
+        const id1 = match.groups.id1
+        const id2 = match.groups.id2
+
+        if (domain && id1) {
+          if (type1 === 'album' && match.groups.type2 === 'track' && id2) {
+            return await this._getTrack(id2, domain)
+          }
+          if (type1 === 'album') return await this._getAlbum(id1, domain)
+          if (type1 === 'artist') return await this._getArtist(id1, domain)
+          if (type1 === 'track') return await this._getTrack(id1, domain)
+        }
+      }
+
+      match = cleanUrl.match(URL_PLAYLIST_PATTERN)
+      if (match?.groups) {
+        const user = match.groups.user
+        const id = match.groups.id
+        const domain = match.groups.domain
+        if (user && id && domain) {
+          return await this._getPlaylist(user, id, domain)
+        }
+      }
+
+      match = cleanUrl.match(URL_PLAYLIST_UUID_PATTERN)
+      if (match?.groups) {
+        const uuid = match.groups.uuid
+        const domain = match.groups.domain
+        if (uuid && domain) {
+          return await this._getPlaylistByUuid(uuid, domain)
+        }
+      }
+
+      return { loadType: 'empty', data: {} }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return { loadType: 'error', exception: { message, severity: 'fault' } }
+    }
+  }
+
+  public async getRecommendations(query: string): Promise<SourceResult> {
+    if (!this.hasToken) {
+      return {
+        loadType: 'error',
+        exception: {
+          message: 'Yandex Music access token is required for recommendations.',
+          severity: 'common'
+        }
+      }
+    }
+
+    let trackId = query
+    if (!/^\d+$/.test(trackId)) {
+      const searchRes = await this.search(query, undefined, 'track')
+      if (searchRes.loadType === 'search' && searchRes.data.length > 0) {
+        const first = searchRes.data[0]
+        if (first) trackId = first.info.identifier
+      } else {
+        return { loadType: 'empty', data: {} }
+      }
+    }
+
+    const data = await this._apiRequest<YandexMusicSimilarTracksResponse>(
+      `/tracks/${trackId}/similar`
+    )
+    const similar = data?.similarTracks
+    if (!Array.isArray(similar) || similar.length === 0) {
+      return { loadType: 'empty', data: {} }
+    }
+
+    const tracks = this._parseTracks(similar, 'com')
+    if (!tracks.length) return { loadType: 'empty', data: {} }
+
+    return {
+      loadType: 'playlist',
+      data: {
+        info: { name: 'Yandex Music Recommendations', selectedTrack: 0 },
+        pluginInfo: { type: 'recommendations' },
+        tracks
+      }
+    }
+  }
+
+  public async getTrackUrl(decodedTrack: TrackInfo): Promise<TrackUrlResult> {
+    if (!this.hasToken) {
+      return {
+        exception: {
+          message: 'Yandex Music token required for stream resolution.',
+          severity: 'common'
+        }
+      }
+    }
+
+    try {
+      const url = await this._getDownloadUrl(decodedTrack.identifier)
+      return { url, protocol: 'https', format: 'mp3' }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger(
+        'error',
+        'YandexMusic',
+        `Failed to obtain download URL: ${message}`
+      )
+      if (this.mirrorOnFailure) {
+        return await this._getMirrorUrl(
+          decodedTrack,
+          e instanceof Error ? e : new Error(message)
+        )
+      }
+      return { exception: { message, severity: 'fault' } }
+    }
+  }
+
+  public async loadStream(
+    _track: TrackInfo,
+    url: string,
+    _protocol?: string,
+    additionalData?: Record<string, unknown>
+  ): Promise<TrackStreamResult> {
+    const stream = new PassThrough()
+    const guildId = String(additionalData?.guildId || 'unbound')
+    const streamContext = `guildId=${guildId} trackId=${_track.identifier} title="${String(_track.title || '-').replace(/"/g, "'")}"`
+    try {
+      const requestStream = async (
+        streamUrl: string,
+        startByte = 0
+      ): Promise<Awaited<ReturnType<typeof http1makeRequest>>> => {
+        const headers =
+          startByte > 0 ? { Range: `bytes=${startByte}-` } : undefined
+        return await http1makeRequest(streamUrl, {
+          method: 'GET',
+          streamOnly: true,
+          headers,
+          localAddress: this.nodelink.routePlanner?.getIP?.() || undefined,
+          proxy: this.config.network?.proxy ?? this.config.proxy
+        })
+      }
+
+      let response = await requestStream(url)
+
+      if (
+        response.error ||
+        (response.statusCode &&
+          response.statusCode !== 200 &&
+          response.statusCode !== 206)
+      ) {
+        const message =
+          response.error || `HTTP ${response.statusCode} on stream fetch.`
+        return { exception: { message, severity: 'fault' } }
+      }
+
+      const initialSourceStream = response.stream as Readable
+      if (!initialSourceStream) {
+        return {
+          exception: {
+            message: 'No readable stream returned from CDN.',
+            severity: 'fault'
+          }
+        }
+      }
+
+      let sourceStream: Readable | null = null
+      let currentUrl = response.finalUrl || url
+      let bytesRead = 0
+      let reconnecting = false
+      let ended = false
+      let consecutiveReconnectFailures = 0
+
+      const wait = async (ms: number): Promise<void> => {
+        await new Promise<void>((resolve) => {
+          const timeout = setTimeout(resolve, ms)
+          timeout.unref?.()
+        })
+      }
+
+      const finishStream = (): void => {
+        if (ended || stream.destroyed || stream.writableEnded) return
+        ended = true
+        stream.emit('finishBuffering')
+        stream.end()
+      }
+
+      const detachSource = (): void => {
+        if (!sourceStream) return
+        sourceStream.removeListener('data', onData)
+        sourceStream.removeListener('end', onEnd)
+        sourceStream.removeListener('error', onError)
+        sourceStream.removeListener('close', onClose)
+      }
+
+      const attachSource = (nextSource: Readable): void => {
+        detachSource()
+        sourceStream = nextSource
+        sourceStream.on('data', onData)
+        sourceStream.on('end', onEnd)
+        sourceStream.on('error', onError)
+        sourceStream.on('close', onClose)
+      }
+
+      const onData = (chunk: Buffer): void => {
+        bytesRead += chunk.length
+        if (consecutiveReconnectFailures > 0) consecutiveReconnectFailures = 0
+        if (!stream.write(chunk)) sourceStream?.pause()
+      }
+
+      const onEnd = (): void => {
+        finishStream()
+      }
+
+      const reconnect = async (reason: string): Promise<void> => {
+        if (ended || stream.destroyed || stream.writableEnded || reconnecting)
+          return
+        reconnecting = true
+
+        while (!ended && !stream.destroyed && !stream.writableEnded) {
+          consecutiveReconnectFailures++
+          const delay = Math.min(
+            300 * 2 ** Math.min(consecutiveReconnectFailures - 1, 5),
+            5000
+          )
+          logger(
+            'debug',
+            'YandexMusic',
+            `[${streamContext}] disconnected reason=${reason} retry=${consecutiveReconnectFailures} offset=${bytesRead} delayMs=${delay} url=${currentUrl}`
+          )
+          await wait(delay)
+          if (ended || stream.destroyed || stream.writableEnded) break
+
+          response = await requestStream(currentUrl, bytesRead)
+          if (response.statusCode === 416) {
+            finishStream()
+            break
+          }
+
+          const badStatus =
+            response.statusCode &&
+            response.statusCode !== 200 &&
+            response.statusCode !== 206
+
+          if (!response.error && !badStatus && response.stream) {
+            currentUrl = response.finalUrl || currentUrl
+            attachSource(response.stream as Readable)
+            reconnecting = false
+            return
+          }
+
+          const shouldRefreshUrl =
+            response.statusCode === 403 ||
+            response.statusCode === 404 ||
+            response.statusCode === 410
+          if (shouldRefreshUrl) {
+            const refreshed = await this.getTrackUrl(_track)
+            if (refreshed.url) {
+              currentUrl = refreshed.url
+            }
+          }
+        }
+
+        reconnecting = false
+      }
+
+      const onError = (err: Error): void => {
+        const netErr = err as NodeJS.ErrnoException
+        const message = err.message || String(err)
+        const isTransient =
+          netErr.code === 'ECONNRESET' ||
+          netErr.code === 'ECONNABORTED' ||
+          netErr.code === 'ETIMEDOUT' ||
+          /aborted|socket hang up|connection reset|timeout/i.test(message)
+
+        if (isTransient) {
+          void reconnect(message)
+          return
+        }
+
+        logger(
+          'error',
+          'YandexMusic',
+          `[${streamContext}] CDN stream error: ${message}`
+        )
+        if (!stream.destroyed) stream.destroy(err)
+      }
+
+      const onClose = (): void => {
+        if (!ended && !reconnecting) {
+          void reconnect('closed')
+        }
+      }
+
+      stream.on('drain', () => {
+        if (sourceStream && !sourceStream.destroyed) sourceStream.resume()
+      })
+
+      stream.on('close', () => {
+        detachSource()
+        sourceStream?.destroy?.()
+      })
+
+      attachSource(initialSourceStream)
+
+      return { stream, type: 'audio/mpeg' }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger(
+        'error',
+        'YandexMusic',
+        `[${streamContext}] stream loading failed: ${message}`
+      )
+      if (!stream.destroyed)
+        stream.destroy(e instanceof Error ? e : new Error(message))
+      return { exception: { message, severity: 'fault' } }
+    }
+  }
+
+  private async _getTrack(id: string, domain: string): Promise<SourceResult> {
+    let data: { result: YandexMusicTrackNode[] } | null
+    try {
+      data = await this._apiRequest<{ result: YandexMusicTrackNode[] }>(
+        `/tracks/${id}`
+      )
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger(
+        'warn',
+        'YandexMusic',
+        `Direct track lookup failed: ${message}. Attempting Song.link fallback.`
+      )
+      const fallback = await this._resolveWithSongLink(
+        `https://song.link/ya/${id}`,
+        'track',
+        id
+      )
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    const node = data?.result?.[0]
+    if (!node || (node.available === false && !this.allowUnavailable)) {
+      const fallback = await this._resolveWithSongLink(
+        `https://song.link/ya/${id}`,
+        'track',
+        id
+      )
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    const track = this._parseTrack(node, domain)
+    if (!track) return { loadType: 'empty', data: {} }
+
+    const songlink = await this._fetchSongLinkData(id)
+    if (songlink) {
+      this._applySongLinkMetadata(track, songlink)
+      await this._enrichFromSongLinkPlatforms(track, songlink)
+    }
+
+    track.encoded = encodeTrack({ ...track.info, details: [] })
+    return { loadType: 'track', data: track }
+  }
+
+  private async _getAlbum(id: string, domain: string): Promise<SourceResult> {
+    const pageSize = ALBUM_MAX_PAGE_ITEMS * Math.max(this.albumLoadLimit, 1)
+    let data: { result: YandexMusicAlbumNode } | null
+    try {
+      data = await this._apiRequest<{ result: YandexMusicAlbumNode }>(
+        `/albums/${id}/with-tracks`,
+        {
+          'page-size': String(pageSize)
+        }
+      )
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger(
+        'warn',
+        'YandexMusic',
+        `Direct album lookup failed: ${message}. Attempting Song.link fallback.`
+      )
+      const fallback = await this._resolveWithSongLink(
+        `https://album.link/ya/${id}`,
+        'album',
+        id
+      )
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    const album = data?.result
+    if (!album?.volumes?.length) {
+      const fallback = await this._resolveWithSongLink(
+        `https://album.link/ya/${id}`,
+        'album',
+        id
+      )
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    const tracks: TrackData[] = []
+    for (const volume of album.volumes) {
+      for (const node of volume) {
+        const track = this._parseTrack(node, domain)
+        if (track) tracks.push(track)
+      }
+    }
+
+    if (!tracks.length) return { loadType: 'empty', data: {} }
+
+    const albumTotal =
+      typeof album.trackCount === 'number' &&
+      Number.isFinite(album.trackCount) &&
+      album.trackCount >= 0
+        ? album.trackCount
+        : null
+    const isPartial =
+      albumTotal !== null ? tracks.length < albumTotal : undefined
+
+    return {
+      loadType: 'playlist',
+      data: {
+        info: { name: album.title || 'Yandex Music Album', selectedTrack: 0 },
+        pluginInfo: {
+          type: 'album',
+          totalTracks: albumTotal,
+          ...(typeof isPartial === 'boolean' ? { isPartial } : {})
+        },
+        tracks
+      }
+    }
+  }
+
+  private async _getArtist(id: string, domain: string): Promise<SourceResult> {
+    const pageSize = ARTIST_MAX_PAGE_ITEMS * Math.max(this.artistLoadLimit, 1)
+    let tracksData: { result: { tracks: YandexMusicTrackNode[] } } | null
+    try {
+      tracksData = await this._apiRequest<{
+        result: { tracks: YandexMusicTrackNode[] }
+      }>(`/artists/${id}/tracks`, {
+        'page-size': String(pageSize)
+      })
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger(
+        'warn',
+        'YandexMusic',
+        `Artist tracks lookup failed: ${message}. Attempting fallback.`
+      )
+      const fallback = await this._resolveWithSongLink(
+        `https://artist.link/ya/${id}`,
+        'artist',
+        id
+      )
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    const tracks = this._parseTracks(tracksData?.result?.tracks || [], domain)
+    if (!tracks.length) return { loadType: 'empty', data: {} }
+
+    const artistData = await this._apiRequest<{
+      result: { artist: YandexMusicArtistNode }
+    }>(`/artists/${id}`)
+    const name = artistData?.result?.artist?.name || 'Unknown Artist'
+
+    return {
+      loadType: 'playlist',
+      data: {
+        info: { name: `${name}'s Top Tracks`, selectedTrack: 0 },
+        pluginInfo: { type: 'artist' },
+        tracks
+      }
+    }
+  }
+
+  private async _getPlaylist(
+    user: string,
+    id: string,
+    domain: string
+  ): Promise<SourceResult> {
+    const pageSize =
+      PLAYLIST_MAX_PAGE_ITEMS * Math.max(this.playlistLoadLimit, 1)
+    const playlistUrl = `https://music.yandex.${domain}/users/${user}/playlists/${id}`
+    let data: { result: YandexMusicPlaylistNode } | null
+    try {
+      data = await this._apiRequest<{ result: YandexMusicPlaylistNode }>(
+        `/users/${user}/playlists/${id}`,
+        {
+          'page-size': String(pageSize),
+          'rich-tracks': 'true'
+        }
+      )
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger(
+        'warn',
+        'YandexMusic',
+        `Playlist lookup failed: ${message}. Attempting Song.link fallback.`
+      )
+      const fallback = await this._resolveWithSongLink(
+        playlistUrl,
+        'playlist',
+        id
+      )
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    return this._parsePlaylistResponse(data, domain)
+  }
+
+  private async _getPlaylistByUuid(
+    uuid: string,
+    domain: string
+  ): Promise<SourceResult> {
+    const pageSize =
+      PLAYLIST_MAX_PAGE_ITEMS * Math.max(this.playlistLoadLimit, 1)
+    const playlistUrl = `https://music.yandex.${domain}/playlists/${uuid}`
+    let data: { result: YandexMusicPlaylistNode } | null
+    try {
+      data = await this._apiRequest<{ result: YandexMusicPlaylistNode }>(
+        `/playlist/${uuid}`,
+        {
+          'page-size': String(pageSize),
+          'rich-tracks': 'true'
+        }
+      )
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      logger(
+        'warn',
+        'YandexMusic',
+        `Playlist UUID lookup failed: ${message}. Attempting Song.link fallback.`
+      )
+      const fallback = await this._resolveWithSongLink(
+        playlistUrl,
+        'playlist',
+        uuid
+      )
+      return fallback || { loadType: 'empty', data: {} }
+    }
+
+    return this._parsePlaylistResponse(data, domain)
+  }
+
+  private _parsePlaylistResponse(
+    data: { result: YandexMusicPlaylistNode } | null,
+    domain: string
+  ): SourceResult {
+    const result = data?.result
+    if (!result?.tracks?.length) return { loadType: 'empty', data: {} }
+
+    const tracks = this._parseTracks(result.tracks, domain)
+    if (!tracks.length) return { loadType: 'empty', data: {} }
+
+    const ownerName = result.owner?.name || result.owner?.login || 'Unknown'
+    const title =
+      String(result.kind) === '3'
+        ? `${ownerName}'s Liked Songs`
+        : result.title || 'Yandex Music Playlist'
+
+    const rawTotal =
+      typeof result.trackCount === 'number' &&
+      Number.isFinite(result.trackCount) &&
+      result.trackCount >= 0
+        ? result.trackCount
+        : null
+    const isPartial = rawTotal !== null ? tracks.length < rawTotal : undefined
+
+    return {
+      loadType: 'playlist',
+      data: {
+        info: { name: title, selectedTrack: 0 },
+        pluginInfo: {
+          type: 'playlist',
+          totalTracks: rawTotal,
+          ...(typeof isPartial === 'boolean' ? { isPartial } : {})
+        },
+        tracks
+      }
+    }
+  }
+
+  private _parseTracks(
+    list: Array<YandexMusicTrackNode | { track: YandexMusicTrackNode }>,
+    domain: string
+  ): TrackData[] {
+    const tracks: TrackData[] = []
+    for (const item of list) {
+      const node =
+        (item as { track?: YandexMusicTrackNode }).track ||
+        (item as YandexMusicTrackNode)
+      const track = this._parseTrack(node, domain)
+      if (track) tracks.push(track)
+    }
+    return tracks
+  }
+
+  private _parseTrack(
+    json: YandexMusicTrackNode,
+    domain: string
+  ): TrackData | null {
+    if (!json || (json.available === false && !this.allowUnavailable))
+      return null
+
+    const artist = this._parseArtistName(json)
+    const album = json.albums?.[0]
+
+    const info: TrackInfo = {
+      title: json.title || 'Unknown Title',
+      author: artist,
+      length: Math.round(Number(json.durationMs || 0)),
+      identifier: String(json.id),
+      isSeekable: true,
+      isStream: false,
+      uri: `https://music.yandex.${domain}/track/${json.id}`,
+      artworkUrl: this._parseCoverUri(json),
+      isrc: json.isrc || null,
+      sourceName: 'yandexmusic',
+      position: 0
+    }
+
+    return {
+      encoded: encodeTrack({ ...info, details: [] }),
+      info,
+      pluginInfo: {
+        albumName: album?.title || null,
+        albumUrl: album
+          ? `https://music.yandex.${domain}/album/${album.id}`
+          : null,
+        unavailable: json.available === false
+      }
+    }
+  }
+
+  private _parseArtistName(json: YandexMusicTrackNode): string {
+    if (
+      json.major &&
+      (json.major as { name: string }).name === 'PODCASTS' &&
+      json.albums?.[0]?.title
+    ) {
+      return json.albums[0].title
+    }
+
+    if (json.artists?.length) {
+      return json.artists.map((a) => a.name).join(', ')
+    }
+
+    return 'Unknown Artist'
+  }
+
+  private _parseCoverUri(json: Record<string, unknown>): string | null {
+    const ogImage = json.ogImage as string | undefined
+    if (ogImage) return this._formatCoverUri(ogImage)
+
+    const coverUri = json.coverUri as string | undefined
+    if (coverUri) return this._formatCoverUri(coverUri)
+
+    const cover = json.cover as Record<string, unknown> | undefined
+    if (cover?.uri) return this._formatCoverUri(cover.uri as string)
+
+    const itemsUri = cover?.itemsUri as string[] | undefined
+    if (itemsUri?.[0]) {
+      const first = itemsUri[0]
+      return first ? this._formatCoverUri(first) : null
+    }
+
+    return null
+  }
+
+  private _formatCoverUri(uri: string): string {
+    return `https://${uri.replace('%%', '400x400')}`
+  }
+
+  private async _apiRequest<T>(
+    path: string,
+    params: Record<string, string> = {}
+  ): Promise<T | null> {
+    const url = new URL(`${API_BASE}${path}`)
+    for (const [key, value] of Object.entries(params)) {
+      url.searchParams.set(key, value)
+    }
+
+    const res = await http1makeRequest(url.toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `OAuth ${this.accessToken}`,
+        'User-Agent': USER_AGENT,
+        'X-Yandex-Music-Client': CLIENT_HEADER
+      },
+      localAddress: this.nodelink.routePlanner?.getIP?.() || undefined,
+      proxy: this.config.network?.proxy ?? this.config.proxy
+    })
+
+    if (res.statusCode !== 200) {
+      throw new Error(`Yandex API returned HTTP ${res.statusCode} for ${path}`)
+    }
+
+    return res.body as T
+  }
+
+  private async _getDownloadUrl(trackId: string | number): Promise<string> {
+    const data = await this._apiRequest<{ result: YandexMusicDownloadInfo[] }>(
+      `/tracks/${trackId}/download-info`
+    )
+    const results = data?.result
+    if (!results?.length)
+      throw new Error(`No download info available for track ${trackId}`)
+
+    const mp3 = results
+      .filter((it) => it.codec === 'mp3')
+      .sort((a, b) => (b.bitrateInKbps || 0) - (a.bitrateInKbps || 0))[0]
+
+    if (!mp3?.downloadInfoUrl)
+      throw new Error(`No high-quality MP3 source found for track ${trackId}`)
+
+    const xml = await this._downloadText(mp3.downloadInfoUrl)
+    const host = this._readXmlTag(xml, 'host')
+    const path = this._readXmlTag(xml, 'path')
+    const ts = this._readXmlTag(xml, 'ts')
+    const s = this._readXmlTag(xml, 's')
+
+    if (!host || !path || !ts || !s)
+      throw new Error('Malformed download-info XML response.')
+
+    const secret = 'XGRlBW9FXlekgbPrRHuSiA'
+    const sign = `${secret}${path}${s}`
+    const md5 = crypto.createHash('md5').update(sign, 'utf8').digest('hex')
+
+    return `https://${host}/get-mp3/${md5}/${ts}${path}`
+  }
+
+  private async _getMirrorUrl(
+    decodedTrack: TrackInfo,
+    originalError: Error
+  ): Promise<TrackUrlResult> {
+    try {
+      const query = `${decodedTrack.title} ${decodedTrack.author}`.trim()
+      const sm = this.nodelink.sources
+      if (!sm) throw originalError
+
+      let res = await sm.searchWithDefault(
+        decodedTrack.isrc ? `"${decodedTrack.isrc}"` : query
+      )
+
+      if (res.loadType !== 'search' || !res.data.length) {
+        res = await sm.searchWithDefault(query)
+      }
+
+      if (res.loadType !== 'search' || !res.data.length) {
+        throw originalError
+      }
+
+      const best = getBestMatch(res.data, decodedTrack, {
+        allowExplicit: this.allowExplicit
+      })
+      if (!best) throw originalError
+
+      const stream = await sm.getTrackUrl(best.info as TrackInfo)
+      return { newTrack: { info: best.info as TrackInfo }, ...stream }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      return { exception: { message, severity: 'fault' } }
+    }
+  }
+
+  private async _downloadText(url: string): Promise<string> {
+    const res = await http1makeRequest(url, {
+      method: 'GET',
+      headers: { Authorization: `OAuth ${this.accessToken}` },
+      localAddress: this.nodelink.routePlanner?.getIP?.() || undefined
+    })
+    if (res.statusCode !== 200)
+      throw new Error(`Download failed with HTTP ${res.statusCode}`)
+    return typeof res.body === 'string' ? res.body : JSON.stringify(res.body)
+  }
+
+  private _readXmlTag(xml: string, tag: string): string | null {
+    const match = xml.match(new RegExp(`<${tag}>([^<]+)</${tag}>`))
+    if (match) {
+      const val = match[1]
+      return val ? val : null
+    }
+    return null
+  }
+
+  private async _resolveWithSongLink(
+    url: string,
+    _type: string,
+    _id: string
+  ): Promise<SourceResult | null> {
+    try {
+      const sm = this.nodelink.sources
+      if (!sm) return null
+      const songlinkSource = sm.getSource('songlink') as
+        | (SourceInstance & {
+            getSongLinkData: (u: string) => Promise<Record<string, unknown>>
+            getPlatformOrder: (l: unknown) => string[]
+            getPlatformSourceName: (p: string) => string | null
+          })
+        | undefined
+      if (!songlinkSource?.getSongLinkData) return null
+
+      const data = await songlinkSource.getSongLinkData(url)
+      const linksByPlatform = data.linksByPlatform as
+        | Record<string, { url: string }>
+        | undefined
+      if (!linksByPlatform) return null
+
+      const platforms =
+        songlinkSource.getPlatformOrder?.(linksByPlatform) ??
+        Object.keys(linksByPlatform)
+
+      for (const platform of platforms) {
+        const platformLink = linksByPlatform[platform]?.url
+        if (!platformLink) continue
+
+        const sourceName =
+          songlinkSource.getPlatformSourceName?.(platform) ?? null
+
+        if (!sourceName || !this._isSourceAvailable(sourceName)) continue
+
+        const source = sm.getSource(sourceName)
+        if (!source?.resolve) continue
+
+        const res = await source.resolve(platformLink)
+        if (res.loadType === 'track' || res.loadType === 'playlist') {
+          return this._decorateSongLinkResult(res, data, url, sourceName)
+        }
+      }
+    } catch (e) {
+      logger(
+        'debug',
+        'YandexMusic',
+        `Song.link resolution failure: ${e instanceof Error ? e.message : String(e)}`
+      )
+    }
+    return null
+  }
+
+  private _decorateSongLinkResult(
+    result: SourceResult,
+    songlink: Record<string, unknown>,
+    originalUrl: string,
+    mirrorSource: string
+  ): SourceResult {
+    const info = {
+      pageUrl: songlink.pageUrl,
+      entityUniqueId: songlink.entityUniqueId,
+      linksByPlatform: songlink.linksByPlatform
+    }
+
+    if (result.loadType === 'track' && result.data) {
+      result.data.pluginInfo = {
+        ...result.data.pluginInfo,
+        songlink: info,
+        originalUrl,
+        mirrorSource
+      }
+    } else if (result.loadType === 'playlist' && result.data) {
+      result.data.pluginInfo = {
+        ...result.data.pluginInfo,
+        songlink: info,
+        originalUrl,
+        mirrorSource
+      }
+    }
+    return result
+  }
+
+  private async _fetchSongLinkData(
+    id: string | number
+  ): Promise<Record<string, unknown> | null> {
+    const sm = this.nodelink.sources
+    if (!sm) return null
+    const songlinkSource = sm.getSource('songlink') as
+      | (SourceInstance & {
+          getSongLinkData: (u: string) => Promise<Record<string, unknown>>
+        })
+      | undefined
+    if (!songlinkSource?.getSongLinkData) return null
+    return await songlinkSource.getSongLinkData(`https://song.link/ya/${id}`)
+  }
+
+  private _applySongLinkMetadata(
+    track: TrackData,
+    data: Record<string, unknown>
+  ): void {
+    const entities = data.entitiesByUniqueId as
+      | Record<string, Record<string, unknown>>
+      | undefined
+    const entity = entities?.[data.entityUniqueId as string]
+    if (!entity) return
+
+    if (!track.info.title && entity.title)
+      track.info.title = String(entity.title)
+    if (!track.info.author && entity.artistName)
+      track.info.author = String(entity.artistName)
+    if (entity.duration && (!track.info.length || track.info.length <= 0)) {
+      track.info.length = Math.round(Number(entity.duration) * 1000)
+    }
+    if (
+      entity.thumbnailUrl &&
+      (!track.info.artworkUrl || track.info.artworkUrl.includes('yandex.net'))
+    ) {
+      track.info.artworkUrl = String(entity.thumbnailUrl)
+    }
+    if (!track.info.isrc && entity.isrc) track.info.isrc = String(entity.isrc)
+  }
+
+  private async _enrichFromSongLinkPlatforms(
+    track: TrackData,
+    data: Record<string, unknown>
+  ): Promise<void> {
+    const links = data.linksByPlatform as
+      | Record<string, { url: string }>
+      | undefined
+    if (!links) return
+
+    const sm = this.nodelink.sources
+    if (!sm) return
+    const songlinkSource = sm.getSource('songlink') as
+      | (SourceInstance & {
+          getPlatformOrder: (l: unknown) => string[]
+          getPlatformSourceName: (p: string) => string | null
+        })
+      | undefined
+    const platforms =
+      songlinkSource?.getPlatformOrder?.(links) ?? Object.keys(links)
+
+    for (const p of platforms) {
+      const url = links[p]?.url
+      if (!url) continue
+
+      const sourceName = songlinkSource?.getPlatformSourceName?.(p) ?? null
+
+      if (!sourceName || !this._isSourceAvailable(sourceName)) continue
+      const source = sm.getSource(sourceName)
+      if (!source?.resolve) continue
+
+      try {
+        const res = await source.resolve(url)
+        if (res.loadType === 'error') continue
+        const candidate =
+          res.loadType === 'track'
+            ? res.data
+            : Array.isArray((res.data as PlaylistData)?.tracks)
+              ? (res.data as PlaylistData).tracks[0]
+              : null
+        if (candidate?.info) {
+          this._applyExternalMetadata(track, candidate.info)
+          if (track.info.length && track.info.isrc) break
+        }
+      } catch {}
+    }
+  }
+
+  private _applyExternalMetadata(track: TrackData, ext: TrackInfo): void {
+    if (!track.info.title && ext.title) track.info.title = ext.title
+    if (!track.info.author && ext.author) track.info.author = ext.author
+    if (!track.info.length || track.info.length <= 0)
+      track.info.length = ext.length
+    if (!track.info.isrc && ext.isrc) track.info.isrc = ext.isrc
+    if (
+      !track.info.artworkUrl ||
+      track.info.artworkUrl.includes('yandex.net')
+    ) {
+      if (ext.artworkUrl) track.info.artworkUrl = ext.artworkUrl
+    }
+  }
+
+  private _isSourceAvailable(name: string): boolean {
+    const sm = this.nodelink.sources
+    if (!sm) return false
+    const config = (
+      this.nodelink.options.sources as unknown as
+        | Record<string, { enabled?: boolean }>
+        | undefined
+    )?.[name]
+    return !!(config?.enabled && sm.getSource(name))
+  }
+
+  private _buildAlbumSearchResult(node: YandexMusicAlbumNode): TrackData {
+    const info: TrackInfo = {
+      title: node.title || 'Unknown Album',
+      author: node.artists?.map((a) => a.name).join(', ') || 'Unknown Artist',
+      length: 0,
+      identifier: String(node.id),
+      isSeekable: true,
+      isStream: false,
+      uri: `https://music.yandex.com/album/${node.id}`,
+      artworkUrl: this._parseCoverUri(node),
+      isrc: null,
+      sourceName: 'yandexmusic',
+      position: 0
+    }
+    return {
+      encoded: encodeTrack({ ...info, details: [] }),
+      info,
+      pluginInfo: { type: 'album' }
+    }
+  }
+
+  private _buildArtistSearchResult(node: YandexMusicArtistNode): TrackData {
+    const info: TrackInfo = {
+      title: node.name || 'Unknown Artist',
+      author: 'Yandex Music',
+      length: 0,
+      identifier: String(node.id),
+      isSeekable: false,
+      isStream: false,
+      uri: `https://music.yandex.com/artist/${node.id}`,
+      artworkUrl: this._parseCoverUri(node),
+      isrc: null,
+      sourceName: 'yandexmusic',
+      position: 0
+    }
+    return {
+      encoded: encodeTrack({ ...info, details: [] }),
+      info,
+      pluginInfo: { type: 'artist' }
+    }
+  }
+
+  private _buildPlaylistSearchResult(node: YandexMusicPlaylistNode): TrackData {
+    const ownerName = node.owner?.name || node.owner?.login || 'Unknown'
+    const login = node.owner?.login || 'unknown'
+    const info: TrackInfo = {
+      title: node.title || 'Yandex Music Playlist',
+      author: ownerName,
+      length: 0,
+      identifier: String(node.kind),
+      isSeekable: true,
+      isStream: false,
+      uri: `https://music.yandex.com/users/${login}/playlists/${node.kind}`,
+      artworkUrl: this._parseCoverUri(node),
+      isrc: null,
+      sourceName: 'yandexmusic',
+      position: 0
+    }
+    return {
+      encoded: encodeTrack({ ...info, details: [] }),
+      info,
+      pluginInfo: { type: 'playlist' }
+    }
+  }
+}
